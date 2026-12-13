@@ -220,6 +220,7 @@ mod tests {
             backdrop_color: [0.0; 4],
             has_backdrop_color: false,
             aspect: None,
+            blur: None,
         }
     }
 
