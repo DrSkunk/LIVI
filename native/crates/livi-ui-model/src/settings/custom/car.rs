@@ -215,15 +215,17 @@ mod tests {
 
     #[test]
     fn obd_diagnostics_distinguish_zero_stale_unsupported_and_errors() {
-        let s = json!({"telemetry": {
-            "speedKph": 0, "rpm": null,
+        let s = json!({"system": {
             "obd2": {
-                "status": "available", "interface": "can0", "bitrate": 500000,
-                "supportedPids": ["0C", "0D"], "timeouts": 2,
-                "signals": {
-                    "speedKph": {"state":"available","unit":"km/h"},
-                    "rpm": {"state":"stale","unit":"rpm"},
-                    "oilC": {"state":"unsupported","unit":"C"}
+                "values": {"speedKph": 0, "rpm": null},
+                "status": {
+                    "status": "available", "interface": "can0", "bitrate": 500000,
+                    "supportedPids": ["0C", "0D"], "timeouts": 2,
+                    "signals": {
+                        "speedKph": {"state":"available","unit":"km/h"},
+                        "rpm": {"state":"stale","unit":"rpm"},
+                        "oilC": {"state":"unsupported","unit":"C"}
+                    }
                 }
             }
         }});
@@ -232,7 +234,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.value == "0.00 km/h · available"));
         assert!(rows.iter().any(|r| r.value == "— rpm · stale"));
         assert!(rows.iter().any(|r| r.value == "— C · unsupported"));
-        let error = json!({"telemetry":{"obd2":{"status":"canError","error":"can0 down"}}});
+        let error = json!({"system":{"obd2":{"status":{"status":"canError","error":"can0 down"}}}});
         assert_eq!(obd2(&error, &Strings::new("en"))[0].value, "CAN error");
     }
 }

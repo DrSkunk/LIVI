@@ -148,7 +148,14 @@ mod tests {
         assert!(visible(&gps, &["gpsEnabled", "gpsDevice", "gpsBaudRate"]));
         assert!(!visible(
             &gps,
-            &["gpsEnabled", "gpsDevice", "gpsBaudRate", "info", "hwinfo"]
+            &[
+                "gpsEnabled",
+                "gpsDevice",
+                "gpsBaudRate",
+                "gpsSpeedEnabled",
+                "info",
+                "hwinfo"
+            ]
         ));
     }
 

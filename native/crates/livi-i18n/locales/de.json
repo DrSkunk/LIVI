@@ -509,6 +509,12 @@
     "noArtwork": "Kein Cover",
     "noFiles": "Keine Musik hier"
   },
+  "power": {
+    "ignitionOff": "Zündung aus",
+    "shuttingDownIn": "Wird in {{seconds}} s heruntergefahren",
+    "shuttingDown": "Wird heruntergefahren...",
+    "restarting": "Wird neu gestartet..."
+  },
   "camera": {
     "noCamera": "Keine Kamera gefunden"
   },

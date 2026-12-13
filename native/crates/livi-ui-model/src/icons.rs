@@ -166,8 +166,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("displayColor", "InvertColorsOutlined"),
     ("uiIcon", "ImageOutlined"),
     ("about", "InfoOutlined"),
-    ("network", "RouterOutlined"),
-    ("ethernet", "LanOutlined"),
     ("internet", "PublicOutlined"),
     ("softwareUpdate", "SystemUpdateAltOutlined"),
     ("logs", "ArticleOutlined"),

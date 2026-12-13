@@ -267,6 +267,7 @@ mod tests {
     fn colors_and_zoom() {
         let mut config = defaults();
         config.dark_mode = true;
+        config.main_ui_night_mode = false;
         config.primary_color_dark = Some("#00ADAD".into());
         config.ui_zoom_percent = 200;
         config.hand = HandDriveType::Rhd;
@@ -280,6 +281,7 @@ mod tests {
     fn night_swaps_the_accents_for_low_glare_red() {
         let mut config = defaults();
         config.dark_mode = true;
+        config.main_ui_night_mode = false;
         config.primary_color_dark = Some("#00ADAD".into());
         config.highlight_color_dark = None;
         let day = look_at(&config, &telemetry(false));
@@ -289,6 +291,8 @@ mod tests {
         assert_eq!(night.primary, Some(NIGHT_PRIMARY));
         assert_eq!(night.highlight, Some(NIGHT_HIGHLIGHT));
         assert_eq!(look(&config), day);
+        config.main_ui_night_mode = true;
+        assert_eq!(look(&config), night);
     }
 
     #[test]

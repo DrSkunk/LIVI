@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_configures_core_loader_and_music_plugins_even_for_telemetry() {
+    fn launcher_configures_core_loader_and_media_plugins_even_for_api() {
         let dir = std::env::current_dir()
             .unwrap()
             .join("target")
@@ -300,7 +300,7 @@ mod tests {
         write_exe(&dir.join("LIVI"), START).unwrap();
         write_exe(&dir.join("resources/core/livi-core"),
             "#!/bin/sh\nprintf '%s\\n' \"$LD_LIBRARY_PATH\" \"$GST_PLUGIN_PATH\" \"$GST_PLUGIN_SYSTEM_PATH\" \"$GST_PLUGIN_SCANNER\" \"$*\"\n").unwrap();
-        for args in [vec![], vec!["telemetry", "demo"]] {
+        for args in [vec![], vec!["api", "demo"]] {
             let output = Command::new(dir.join("LIVI"))
                 .args(&args)
                 .env("LD_LIBRARY_PATH", "/existing")

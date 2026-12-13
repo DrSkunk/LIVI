@@ -509,6 +509,12 @@
     "noArtwork": "暂无封面",
     "noFiles": "这里没有音乐"
   },
+  "power": {
+    "ignitionOff": "点火开关已关闭",
+    "shuttingDownIn": "将在 {{seconds}} 秒后关机",
+    "shuttingDown": "正在关机...",
+    "restarting": "正在重启..."
+  },
   "camera": {
     "noCamera": "未找到摄像头"
   },

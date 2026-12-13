@@ -509,6 +509,12 @@
     "noArtwork": "Pas de pochette",
     "noFiles": "Pas de musique ici"
   },
+  "power": {
+    "ignitionOff": "Contact coupé",
+    "shuttingDownIn": "Arrêt dans {{seconds}} s",
+    "shuttingDown": "Arrêt en cours...",
+    "restarting": "Redémarrage en cours..."
+  },
   "camera": {
     "noCamera": "Aucune caméra trouvée"
   },

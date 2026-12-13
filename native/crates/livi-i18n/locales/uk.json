@@ -509,6 +509,12 @@
     "noArtwork": "Немає обкладинки",
     "noFiles": "Тут немає музики"
   },
+  "power": {
+    "ignitionOff": "Запалювання вимкнено",
+    "shuttingDownIn": "Вимкнення через {{seconds}} с",
+    "shuttingDown": "Вимкнення...",
+    "restarting": "Перезапуск..."
+  },
   "camera": {
     "noCamera": "Камеру не знайдено"
   },
