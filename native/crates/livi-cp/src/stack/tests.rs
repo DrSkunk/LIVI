@@ -5,6 +5,8 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tokio::net::TcpStream;
+
 use super::*;
 use crate::identity::load_or_create;
 use crate::media::AudioStream;
@@ -247,6 +249,10 @@ impl Rig {
     }
 
     async fn with_capture(capture: bool) -> Self {
+        Self::build(capture, true).await
+    }
+
+    async fn build(capture: bool, video_playback: bool) -> Self {
         let dir = TempDir::new();
         let identity = load_or_create(&dir.0.join("identity.json"));
         let pairings = Pairings::new(dir.0.join("pairings.json"));
@@ -256,6 +262,7 @@ impl Rig {
         let helper_lines = crate::helper_sock::tests::serve(&helper_path, |_| None);
         let mut info = crate::info::tests::sample();
         info.hevc = false;
+        info.video_playback = video_playback;
         let (_tx, config) = watch::channel(StackConfig {
             info,
             audio_device: "out".into(),
@@ -872,6 +879,21 @@ async fn leaving_park_hides_the_picture_and_the_sound_plays_on() {
 }
 
 #[tokio::test]
+async fn without_a_url_player_the_video_stays_with_the_phone() {
+    let mut rig = Rig::build(false, false).await;
+    let secret = rig.secret;
+    rig.phone.verify(&secret, b"phone-1").await;
+    let offered = Value::Array(vec![Value::String(video_playback::FEATURE.into())]);
+    let session = dict([("timingPort", Value::Int(9)), ("features", offered)]);
+    let resp = rig.phone.plist("SETUP", "/s", &session).await;
+    let enabled = resp
+        .get("enabledFeatures")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(!enabled.contains(&Value::String(video_playback::FEATURE.into())));
+}
+
+#[tokio::test]
 async fn the_video_playback_trial_claims_the_feature_and_keeps_payloads() {
     let mut rig = Rig::with_capture(true).await;
     let secret = rig.secret;
@@ -1046,7 +1068,7 @@ async fn vehicle_state_is_claimed_described_and_answered_on_its_own_stream() {
     let mut rig = Rig::new().await;
     let secret = rig.secret;
     rig.phone.verify(&secret, b"phone-1").await;
-    let warmer = serde_json::json!({ "driverTargetC": 23 })
+    let warmer = serde_json::json!({ "Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature": 23 })
         .as_object()
         .cloned()
         .unwrap();
@@ -1059,29 +1081,6 @@ async fn vehicle_state_is_claimed_described_and_answered_on_its_own_stream() {
         .and_then(Value::as_array)
         .unwrap();
     assert!(enabled.contains(&Value::String(vehicle_state::FEATURE.into())));
-    let climate = loop {
-        if let StackEvent::Climate(c) = rig.event().await
-            && c["driverTargetC"] == 23.0
-        {
-            break c;
-        }
-    };
-    assert_eq!(
-        climate["auto"], true,
-        "LIVI's climate waits for the vehicle state"
-    );
-    let by_hand = serde_json::json!({ "fanLevel": 6 })
-        .as_object()
-        .cloned()
-        .unwrap();
-    rig.cmds.send(StackCmd::Climate(by_hand)).unwrap();
-    let StackEvent::Climate(climate) = rig.event().await else {
-        panic!("no climate")
-    };
-    assert_eq!(
-        (&climate["fanLevel"], &climate["auto"]),
-        (&6.into(), &false.into())
-    );
     let info = rig
         .phone
         .plist("GET", "/info", &Value::Dict(Vec::new()))
@@ -1122,17 +1121,22 @@ async fn vehicle_state_is_claimed_described_and_answered_on_its_own_stream() {
         ("command", opack::Value::str("configRequest")),
         ("transactionID", opack::Value::Int(-5)),
     ]);
-    let message = opack::encode(&opack::dict([
-        ("pluginID", opack::Value::Int(0)),
-        ("pluginData", opack::Value::Data(opack::encode(&ask))),
-    ]));
-    let mut package = vec![0u8; 32];
-    package[..4].copy_from_slice(&(32 + message.len() as u32).to_be_bytes());
-    package[4..8].copy_from_slice(b"asyn");
-    package[16..20].copy_from_slice(b"cmnd");
-    package.extend_from_slice(&message);
+    let package = |ask: &opack::Value| {
+        let message = opack::encode(&opack::dict([
+            ("pluginID", opack::Value::Int(0)),
+            ("pluginData", opack::Value::Data(opack::encode(ask))),
+        ]));
+        let mut package = vec![0u8; 32];
+        package[..4].copy_from_slice(&(32 + message.len() as u32).to_be_bytes());
+        package[4..8].copy_from_slice(b"asyn");
+        package[16..20].copy_from_slice(b"cmnd");
+        package.extend_from_slice(&message);
+        package
+    };
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    sock.write_all(&cipher.encrypt(&package)).await.unwrap();
+    sock.write_all(&cipher.encrypt(&package(&ask)))
+        .await
+        .unwrap();
 
     let (mut sealed, mut plain) = (Vec::new(), Vec::new());
     let mut chunk = vec![0u8; 16 * 1024];
@@ -1166,6 +1170,30 @@ async fn vehicle_state_is_claimed_described_and_answered_on_its_own_stream() {
     assert_eq!(
         answer.get("transactionID").and_then(opack::Value::as_int),
         Some(-5)
+    );
+
+    const FAN_LEVEL: i64 = 525;
+    let by_hand = opack::dict([
+        ("command", opack::Value::str("writeRequest")),
+        ("transactionID", opack::Value::Int(-6)),
+        (
+            "values",
+            opack::Value::Dict(vec![(opack::Value::Int(FAN_LEVEL), opack::Value::Int(6))]),
+        ),
+    ]);
+    sock.write_all(&cipher.encrypt(&package(&by_hand)))
+        .await
+        .unwrap();
+    let climate = loop {
+        if let StackEvent::Climate(c) = rig.event().await {
+            break c;
+        }
+    };
+    assert_eq!(climate["Vehicle.Cabin.HVAC.IsAuto"], false);
+    assert!(climate.contains_key("Vehicle.Cabin.HVAC.Station.Row1.Driver.FanSpeed"));
+    assert!(
+        !climate.contains_key("Vehicle.Cabin.HVAC.Station.Row1.Driver.Temperature"),
+        "the phone sends only what it changed, the car keeps its own values"
     );
 }
 
@@ -1407,6 +1435,7 @@ async fn a_verified_session_streams_and_takes_input() {
     }
     rig.cmds.send(StackCmd::LimitedUi(true)).unwrap();
     rig.cmds.send(StackCmd::Siri).unwrap();
+    rig.cmds.send(StackCmd::MapZoom { zoom_in: true }).unwrap();
     rig.cmds
         .send(StackCmd::Media(hid::media_button::NEXT))
         .unwrap();

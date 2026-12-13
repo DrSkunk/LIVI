@@ -4,8 +4,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
+#[cfg(feature = "bluez")]
 use zbus::Connection;
 
 use crate::state::HelperState;
@@ -41,6 +43,10 @@ pub trait Paging {
 
     fn link(&self, _mac: &str) -> impl Future<Output = Link> + Send {
         async { Link::Down }
+    }
+
+    fn pairing(&self, _mac: &str) -> impl Future<Output = bool> + Send {
+        async { false }
     }
 
     fn poke(&self, _mac: &str, _wake: Option<&str>) -> impl Future<Output = ()> + Send {
@@ -87,6 +93,10 @@ pub async fn run(radio: impl Paging, state: Arc<HelperState>) {
             Link::Up => {
                 attempts.remove(mac);
                 next_try.remove(mac);
+                if radio.pairing(mac).await {
+                    stale_since.remove(mac);
+                    continue;
+                }
                 let since = *stale_since.entry(mac.clone()).or_insert_with(Instant::now);
                 if since.elapsed() >= STALE {
                     stale_since.remove(mac);
@@ -122,23 +132,30 @@ pub async fn run(radio: impl Paging, state: Arc<HelperState>) {
     }
 }
 
+#[cfg(feature = "bluez")]
 pub struct Bluez {
     pub conn: Connection,
     pub adapter: String,
     pub ap_iface: String,
 }
 
+#[cfg(feature = "bluez")]
 impl Paging for Bluez {
     fn ready(&self) -> bool {
         crate::net::wlan_link_local(&self.ap_iface).is_some()
     }
 
     async fn link(&self, mac: &str) -> Link {
-        match device_connected(&self.conn, &device_path(&self.adapter, mac)).await {
+        match device_is(&self.conn, &device_path(&self.adapter, mac), "Connected").await {
             Some(true) => Link::Up,
             Some(false) => Link::Down,
             None => Link::Unknown,
         }
+    }
+
+    async fn pairing(&self, mac: &str) -> bool {
+        let path = device_path(&self.adapter, mac);
+        device_is(&self.conn, &path, "Paired").await == Some(false)
     }
 
     async fn poke(&self, mac: &str, wake: Option<&str>) {
@@ -169,6 +186,7 @@ impl Paging for Bluez {
     }
 }
 
+#[cfg(feature = "bluez")]
 fn device_path(adapter: &str, mac: &str) -> String {
     format!(
         "/org/bluez/{}/dev_{}",
@@ -177,14 +195,15 @@ fn device_path(adapter: &str, mac: &str) -> String {
     )
 }
 
-async fn device_connected(conn: &Connection, path: &str) -> Option<bool> {
+#[cfg(feature = "bluez")]
+async fn device_is(conn: &Connection, path: &str, property: &str) -> Option<bool> {
     let reply = conn
         .call_method(
             Some("org.bluez"),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
-            &("org.bluez.Device1", "Connected"),
+            &("org.bluez.Device1", property),
         )
         .await
         .ok()?;
@@ -192,6 +211,7 @@ async fn device_connected(conn: &Connection, path: &str) -> Option<bool> {
     bool::try_from(value).ok()
 }
 
+#[cfg(feature = "bluez")]
 async fn page(conn: &Connection, path: &str, uuid: Option<&str>) -> Result<(), zbus::Error> {
     match uuid {
         Some(uuid) => {
@@ -218,6 +238,7 @@ async fn page(conn: &Connection, path: &str, uuid: Option<&str>) -> Result<(), z
     Ok(())
 }
 
+#[cfg(feature = "bluez")]
 async fn disconnect(conn: &Connection, path: &str) -> Result<(), zbus::Error> {
     conn.call_method(
         Some("org.bluez"),
@@ -228,4 +249,56 @@ async fn disconnect(conn: &Connection, path: &str) -> Result<(), zbus::Error> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Radio {
+        pairing: Arc<AtomicBool>,
+        cuts: Arc<AtomicU32>,
+    }
+
+    impl Paging for Radio {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        async fn page(&self, _: &str, _: Option<&str>) -> Option<bool> {
+            None
+        }
+
+        async fn link(&self, _: &str) -> Link {
+            Link::Up
+        }
+
+        async fn pairing(&self, _: &str) -> bool {
+            self.pairing.load(Ordering::SeqCst)
+        }
+
+        async fn disconnect(&self, _: &str) {
+            self.cuts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_without_a_session_is_cut_but_never_while_it_pairs() {
+        let state = Arc::new(HelperState::default());
+        state.set_reconnect_targets(vec![("aa:bb:cc:dd:ee:ff".into(), None)]);
+        let radio = Radio::default();
+        radio.pairing.store(true, Ordering::SeqCst);
+        let running = tokio::spawn(run(radio.clone(), state));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(radio.cuts.load(Ordering::SeqCst), 0);
+        radio.pairing.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(radio.cuts.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(radio.cuts.load(Ordering::SeqCst), 1);
+        running.abort();
+    }
 }

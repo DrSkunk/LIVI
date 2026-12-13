@@ -31,7 +31,7 @@ for GST_ROOT in "$HERE"/resources/gstreamer/linux-*; do
     export GST_PLUGIN_SCANNER="$GST_ROOT/libexec/gstreamer-1.0/gst-plugin-scanner"
     break
 done
-[ "$1" = telemetry ] && exec "$HERE/resources/core/livi-core" "$@"
+[ "$1" = api ] && exec "$HERE/resources/core/livi-core" "$@"
 export LIVI_RESOURCES="$HERE/resources"
 if [ "$LIVI_OS" = 1 ] && [ "$LIVI_OS_API" = 2 ]; then
     export LIVI_GST_HEVC_LEGACY_SLICE=1

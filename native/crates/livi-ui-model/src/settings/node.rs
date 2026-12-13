@@ -40,16 +40,20 @@ pub enum Shown {
     Plain,
     Percent,
     Suffix(&'static str),
+    Fixed(&'static str),
     DashIfNegative,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
     NotLinux,
+    Never,
+    Matches(&'static [(&'static str, &'static [&'static str])]),
     DisplaysSettable,
     DisplaysNotSettable,
     /// LIVI OS without its network helper, or not LIVI OS at all.
     NoNetwork,
+    MfiOnBoard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,8 @@ pub enum Radio {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionSource {
     AudioSinks,
+    EqProfiles,
+    EqSlopes(&'static str),
     AudioSources,
     Connectors,
     DisplayModes(Screen),
@@ -75,6 +81,7 @@ pub enum OptionSource {
     WifiChannels,
     WifiCountries,
     WifiInterfaces,
+    WifiClientInterfaces,
     BtAdapters,
     DabGains,
     Cameras,
@@ -83,6 +90,7 @@ pub enum OptionSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnPick {
     SwitchDongleOn(Radio),
+    EvenSlope(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +113,7 @@ pub struct Choice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomPage {
     About,
+    AudioInfo,
     CarReadings,
     Obd2Info,
     ColorCalibration,
@@ -112,6 +121,13 @@ pub enum CustomPage {
     DabReceiver,
     DabStations,
     DashboardLayouts,
+    EqCurve,
+    EqFilter,
+    EqFilterCurve,
+    EqFilters,
+    EqFiltersCurve,
+    EqProfile,
+    EqProfiles,
     FmReceiver,
     FmStations,
     GpsHwInfo,
@@ -124,6 +140,10 @@ pub enum CustomPage {
     SoftwareUpdate,
     Touch(Screen),
     WifiLinkInfo,
+    WifiApPeers,
+    WifiClientInfo,
+    WifiNetworks,
+    Ethernet,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,7 +171,6 @@ pub enum Kind {
         options: Vec<Choice>,
         source: Option<OptionSource>,
         label_path: Option<&'static str>,
-        read_only: Option<Condition>,
         on_pick: Option<OnPick>,
     },
     Slider,
@@ -160,6 +179,13 @@ pub enum Kind {
     },
     Custom(CustomPage),
     BtDeviceList,
+    Clock(ClockPart),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockPart {
+    Date,
+    Time,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,7 +197,6 @@ pub struct Node {
     pub page_title: Option<Label>,
     pub display_value: bool,
     pub shown: Shown,
-    pub disabled: Option<Condition>,
     pub hidden: Option<Condition>,
 }
 
@@ -185,7 +210,6 @@ impl Node {
             page_title: None,
             display_value: false,
             shown: Shown::Plain,
-            disabled: None,
             hidden: None,
         }
     }
@@ -242,7 +266,6 @@ impl Node {
                 options,
                 source: None,
                 label_path: None,
-                read_only: None,
                 on_pick: None,
             },
             label,
@@ -256,6 +279,10 @@ impl Node {
 
     pub fn custom(label: Label, path: &'static str, page: CustomPage) -> Self {
         Self::new(Kind::Custom(page), label, path)
+    }
+
+    pub fn clock(label: Label, path: &'static str, part: ClockPart) -> Self {
+        Self::new(Kind::Clock(part), label, path)
     }
 
     pub fn bt_device_list(label: Label, path: &'static str) -> Self {
@@ -272,6 +299,11 @@ impl Node {
         self
     }
 
+    pub fn at_path(mut self, path: &'static str) -> Self {
+        self.path = path;
+        self
+    }
+
     pub fn display_value(mut self) -> Self {
         self.display_value = true;
         self
@@ -279,11 +311,6 @@ impl Node {
 
     pub fn shown(mut self, shown: Shown) -> Self {
         self.shown = shown;
-        self
-    }
-
-    pub fn disabled(mut self, when: Condition) -> Self {
-        self.disabled = Some(when);
         self
     }
 
@@ -343,13 +370,6 @@ impl Node {
     pub fn label_path(mut self, path: &'static str) -> Self {
         if let Kind::Select { label_path, .. } = &mut self.kind {
             *label_path = Some(path);
-        }
-        self
-    }
-
-    pub fn read_only(mut self, when: Condition) -> Self {
-        if let Kind::Select { read_only, .. } = &mut self.kind {
-            *read_only = Some(when);
         }
         self
     }

@@ -238,24 +238,6 @@ fn handle_line(state: &mut LiviState, line: &str) {
                 crate::layout::set_fullscreen(state, idx, on);
             }
         }
-        Command::Claim(tag) => {
-            if crate::shell::bind_waiting_plane(state, &tag) {
-                log::info!("ctrl < claim {tag} (took the plane already waiting)");
-            } else if state.pending_video_tags.len() < 16 {
-                state.pending_video_tags.push_back(tag.clone());
-                log::info!(
-                    "ctrl < claim {tag} (pending: {:?})",
-                    state.pending_video_tags
-                );
-            }
-        }
-        Command::Unclaim(tag) => {
-            state.pending_video_tags.retain(|t| *t != tag);
-            log::info!(
-                "ctrl < unclaim {tag} (pending: {:?})",
-                state.pending_video_tags
-            );
-        }
         Command::Place {
             tag,
             screen,
@@ -328,6 +310,14 @@ fn handle_line(state: &mut LiviState, line: &str) {
             if !dbg {
                 crate::host::damage_all(state);
             }
+        }
+        Command::Blur { role, band } => {
+            if let Some(idx) = state.screen_idx_by_role(&role) {
+                state.screens[idx].blur = band;
+                crate::host::damage_all(state);
+            }
+            let line = format!("blurs {}\n", u8::from(state.blurs));
+            send(state, &line);
         }
         Command::TouchCals(count) => crate::drm::touch_calibrations(state, count),
         Command::TouchCal { name, cal } => crate::drm::touch_calibration(state, name, cal),

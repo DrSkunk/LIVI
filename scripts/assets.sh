@@ -1,16 +1,17 @@
 #!/bin/sh
-# GStreamer bundles, dongle firmware and the provisioning tool, kept on the "assets" release
+# GStreamer bundles, firmware and the provisioning tool, kept on the "assets" release
 # instead of in git.
 #
 # usage: assets.sh fetch gstreamer <platform>...
-#        assets.sh fetch livi-link
+#        assets.sh fetch livi-link|livi-os
 #        assets.sh publish gstreamer <platform> <archive>
-#        assets.sh publish livi-link
+#        assets.sh publish livi-link|livi-os
 #        assets.sh publish provision <dir>
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TAG=assets
 URL=${LIVI_ASSETS_URL:-https://github.com/DrSkunk/LIVI/releases/download/$TAG}
+UPSTREAM_URL=https://github.com/f-io/LIVI/releases/download/$TAG
 
 sha() {
   if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
@@ -21,7 +22,11 @@ short() {
 }
 
 download() {
-  curl -fsSL --retry 3 --retry-all-errors -o "$2" "$URL/$1"
+  if ! curl -fsSL --retry 3 -o "$2" "$URL/$1"; then
+    [ -z "${LIVI_ASSETS_URL:-}" ] || return 1
+    echo "$1: trying upstream release assets" >&2
+    curl -fsSL --retry 3 --retry-all-errors -o "$2" "$UPSTREAM_URL/$1"
+  fi
   [ "$(sha "$2")" = "$3" ] || { echo "$1: checksum mismatch" >&2; rm -f "$2"; exit 1; }
 }
 
@@ -62,8 +67,8 @@ fetch_gstreamer() {
   echo "fetched gstreamer $1"
 }
 
-fetch_livi_link() {
-  for json in "$ROOT"/assets/livi-link/*/firmware.json; do
+fetch_firmware() {
+  for json in "$ROOT/assets/$1"/*/firmware.json; do
     [ -f "$json" ] || continue
     dir=$(dirname "$json")
     file=$(fw_field "$json" file)
@@ -86,8 +91,8 @@ publish_gstreamer() {
   echo "$sum" > "$dir/sha256.txt"
 }
 
-publish_livi_link() {
-  for json in "$ROOT"/assets/livi-link/*/firmware.json; do
+publish_firmware() {
+  for json in "$ROOT/assets/$1"/*/firmware.json; do
     [ -f "$json" ] || continue
     dir=$(dirname "$json")
     file=$(fw_field "$json" file)
@@ -101,7 +106,7 @@ publish_livi_link() {
 publish_provision() {
   dir=$ROOT/assets/livi-link-provision
   version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/native/Cargo.toml")
-  build=${LIVI_BUILD:-$(git -C "$ROOT" rev-parse --short=8 HEAD)}
+  build=${LIVI_BUILD:-$(git -C "$ROOT" rev-parse HEAD | cut -c1-7)}
   mkdir -p "$dir"
   for tool in "$1"/livi-link-provision-*; do
     [ -f "$tool" ] || continue
@@ -115,9 +120,9 @@ publish_provision() {
 
 case "${1:-} ${2:-}" in
   "fetch gstreamer") shift 2; for p in "$@"; do fetch_gstreamer "$p"; done ;;
-  "fetch livi-link") fetch_livi_link ;;
+  "fetch livi-link" | "fetch livi-os") fetch_firmware "$2" ;;
   "publish gstreamer") publish_gstreamer "$3" "$4" ;;
-  "publish livi-link") publish_livi_link ;;
+  "publish livi-link" | "publish livi-os") publish_firmware "$2" ;;
   "publish provision") publish_provision "$3" ;;
   *) sed -n '5,9s/^# //p' "$0" >&2; exit 2 ;;
 esac

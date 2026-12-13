@@ -104,7 +104,7 @@ pub fn follow_os_state(hub: Arc<Hub>) {
 }
 
 pub fn owns_host() -> bool {
-    crate::livi_os::active() || std::env::var("LIVI_KIOSK").is_ok_and(|v| v == "1")
+    cfg!(livi_os) || crate::livi_os::active() || std::env::var("LIVI_KIOSK").is_ok_and(|v| v == "1")
 }
 
 fn helper(livi_os: bool) -> &'static str {
@@ -141,6 +141,26 @@ async fn request_with(command: &mut Command) -> Result<(), String> {
 }
 
 pub async fn request(action: Power) -> Result<(), String> {
+    #[cfg(livi_os)]
+    if !crate::livi_os::active() {
+        return tokio::task::spawn_blocking(move || {
+            // SAFETY: sync and reboot take plain values and access no Rust memory.
+            unsafe {
+                libc::sync();
+                libc::reboot(match action {
+                    Power::Off => libc::LINUX_REBOOT_CMD_POWER_OFF,
+                    Power::Reboot => libc::LINUX_REBOOT_CMD_RESTART,
+                });
+            }
+            Err(format!(
+                "Could not {}: {}",
+                action.arg(),
+                std::io::Error::last_os_error()
+            ))
+        })
+        .await
+        .map_err(|e| format!("Power request failed: {e}"))?;
+    }
     let helper = Path::new(helper(crate::livi_os::active()));
     if !helper.is_file() {
         return Err(format!(

@@ -21,6 +21,10 @@ fn opened(answer: &[u8]) -> Value {
     opack::decode(outer.get("pluginData").and_then(Value::as_data).unwrap()).unwrap()
 }
 
+fn vss(v: serde_json::Value) -> Gauges {
+    v.as_object().cloned().unwrap()
+}
+
 fn by_iid(entries: &[(i64, Value)]) -> Value {
     Value::Dict(
         entries
@@ -200,7 +204,11 @@ fn climate_and_seats_come_only_with_the_climate_controls() {
     let mut without = VehicleState::new(false, "9.5.0", "").with_climate(false);
     assert!(without.set_climate(&default_climate()).is_empty());
     assert!(!iids(&without).contains(&512));
-    assert!(!iids(&without).contains(&1024));
+    assert!(without.characteristic(SEAT_HEATING[0].0).is_none());
+    assert!(
+        iids(&without).contains(&SEATS),
+        "the seat belts come without the climate controls"
+    );
     assert!(without.climate().is_none());
     let with = VehicleState::new(false, "9.5.0", "").with_climate(true);
     let order = iids(&with);
@@ -326,6 +334,10 @@ fn both_front_seats_heat_in_two_steps() {
         .get("services")
         .and_then(bplist::Value::as_array)
         .unwrap();
+    let services: Vec<_> = services
+        .iter()
+        .filter(|s| s.get("type").and_then(bplist::Value::as_int) == Some(0x2200_0001))
+        .collect();
     assert_eq!(services.len(), 2);
     for service in services {
         assert_eq!(
@@ -791,9 +803,13 @@ fn climate_is_described_and_set_from_the_phone() {
     });
     assert_eq!(hybrid.values.get(&2564), Some(&Value::Int(5500)));
     assert_eq!(hybrid.values.get(&ENGINE_POWER), Some(&Value::Real(0.0)));
-    hybrid.set_gauges(&serde_json::from_str(r#"{"rpm":2512.4}"#).unwrap());
+    hybrid.set_gauges(&vss(
+        serde_json::json!({ p::Powertrain::CombustionEngine::Speed: 2512.4 }),
+    ));
     assert_eq!(hybrid.values.get(&ENGINE_RPM), Some(&Value::Int(2512)));
-    hybrid.set_gauges(&serde_json::from_str(r#"{"rpm":9000}"#).unwrap());
+    hybrid.set_gauges(&vss(
+        serde_json::json!({ p::Powertrain::CombustionEngine::Speed: 9000 }),
+    ));
     assert_eq!(
         hybrid.values.get(&ENGINE_RPM),
         Some(&Value::Int(6000)),
@@ -846,25 +862,54 @@ fn climate_is_described_and_set_from_the_phone() {
 }
 
 #[test]
-fn climate_reads_as_the_telemetry_block() {
-    let climate = serde_json::Value::Object(default_climate());
-    assert_eq!(
-        climate,
-        serde_json::json!({
-            "on": true, "auto": true, "ac": true, "maxAc": false, "maxDefrost": false,
-            "recirculation": false, "zonesSynced": false,
-            "driverTargetC": 21.0, "passengerTargetC": 21.0,
-            "driverCabinC": 21.0, "passengerCabinC": 21.0,
-            "fanLevel": 3, "fanAuto": true,
-            "frontWindowHeating": 0, "rearWindowHeating": 0,
-            "ventUpper": false, "ventMiddle": true, "ventLower": false, "ventsAuto": true,
-            "driverSeatHeating": 0, "passengerSeatHeating": 0
-        })
-    );
+fn climate_reads_as_vss_signals() {
+    use p::Cabin::HVAC as hvac;
+    let climate = default_climate();
+    let expected = [
+        (hvac::IsOn, true.into()),
+        (hvac::IsAuto, true.into()),
+        (hvac::IsAirConditioningActive, true.into()),
+        (hvac::IsMaxAirConditioningActive, false.into()),
+        (hvac::IsMaxDefrostActive, false.into()),
+        (hvac::IsRecirculationActive, false.into()),
+        (hvac::IsZoneSyncActive, false.into()),
+        (hvac::Station::Row1::Driver::Temperature, 21.0.into()),
+        (hvac::Station::Row1::Passenger::Temperature, 21.0.into()),
+        (hvac::Station::Row1::Driver::CabinTemperature, 21.0.into()),
+        (
+            hvac::Station::Row1::Passenger::CabinTemperature,
+            21.0.into(),
+        ),
+        (hvac::Station::Row1::Driver::FanSpeed, 43.into()),
+        (hvac::IsFanAuto, true.into()),
+        (hvac::IsFrontDefrosterActive, false.into()),
+        (hvac::IsRearDefrosterActive, false.into()),
+        (hvac::IsUpperVentOpen, false.into()),
+        (hvac::IsMiddleVentOpen, true.into()),
+        (hvac::IsLowerVentOpen, false.into()),
+        (hvac::IsAirDistributionAuto, true.into()),
+        (p::Cabin::Seat::Row1::DriverSide::HeatingCooling, 0.into()),
+        (
+            p::Cabin::Seat::Row1::PassengerSide::HeatingCooling,
+            0.into(),
+        ),
+    ];
+    let expected: Climate = expected
+        .into_iter()
+        .map(|(path, v): (&str, serde_json::Value)| (path.to_string(), v))
+        .collect();
+    assert_eq!(climate, expected);
+    for path in climate.keys() {
+        assert!(livi_core_proto::vss::signal(path).is_some(), "{path}");
+    }
 }
 
 #[test]
 fn livi_sets_climate_and_the_phone_hears_what_changed() {
+    use p::Cabin::HVAC as hvac;
+    const FAN_SPEED: &str = hvac::Station::Row1::Driver::FanSpeed;
+    const DRIVER: &str = hvac::Station::Row1::Driver::Temperature;
+    const SEAT: &str = p::Cabin::Seat::Row1::DriverSide::HeatingCooling;
     let mut state = VehicleState::new(false, "9.5.0", "2026-10-15 14:30").with_climate(true);
     let (level, on) = FAN;
     let iids = [AUTO_CLIMATE, FAN_AUTO, level, on, DRIVER_TARGET_TEMPERATURE];
@@ -885,47 +930,45 @@ fn livi_sets_climate_and_the_phone_hears_what_changed() {
     };
 
     assert_eq!(
-        set(&mut state, serde_json::json!({ "fanLevel": 5 })),
-        Some(by_iid(&[
-            (level, Value::Int(5)),
-            (FAN_AUTO, Value::Bool(false)),
-            (AUTO_CLIMATE, Value::Bool(false))
-        ])),
-        "the fan set by hand ends AUTO, as on the phone"
+        set(&mut state, serde_json::json!({ FAN_SPEED: 71 })),
+        Some(by_iid(&[(level, Value::Int(5))])),
+        "the car runs its own AUTO, its fan does not end it"
     );
-    assert_eq!(set(&mut state, serde_json::json!({ "fanLevel": 5 })), None);
+    assert_eq!(set(&mut state, serde_json::json!({ FAN_SPEED: 71 })), None);
     assert_eq!(
-        set(
-            &mut state,
-            serde_json::json!({ "auto": true, "fanAuto": false })
-        ),
-        Some(by_iid(&[(AUTO_CLIMATE, Value::Bool(true))])),
-        "what was named stands against the rules"
+        set(&mut state, serde_json::json!({ FAN_SPEED: 70 })),
+        None,
+        "a percent within the same level changes nothing"
+    );
+    assert_eq!(
+        set(&mut state, serde_json::json!({ hvac::IsAuto: false })),
+        Some(by_iid(&[(AUTO_CLIMATE, Value::Bool(false))])),
+        "only what the car names changes"
     );
     assert_eq!(
         set(
             &mut state,
-            serde_json::json!({ "driverTargetC": 21.3, "fanLevel": 0 })
+            serde_json::json!({ DRIVER: 21.3, FAN_SPEED: 0 })
         ),
         Some(by_iid(&[
             (DRIVER_TARGET_TEMPERATURE, Value::Real(21.5)),
-            (on, Value::Bool(false)),
-            (level, Value::Int(0)),
-            (AUTO_CLIMATE, Value::Bool(false))
+            (level, Value::Int(0))
         ]))
     );
     set(
         &mut state,
         serde_json::json!({
-            "driverTargetC": 40, "driverSeatHeating": 5, "ventsAuto": false,
-            "fanLevel": "high", "rear": 1
+            DRIVER: 40, SEAT: 90, hvac::IsAirDistributionAuto: false,
+            hvac::IsFrontDefrosterActive: true, FAN_SPEED: "high", "Vehicle.Cabin.HVAC.Rear": 1
         }),
     );
     let climate = state.climate().unwrap();
-    assert_eq!(climate["driverTargetC"], 28.0);
-    assert_eq!(climate["driverSeatHeating"], 2);
-    assert_eq!(climate["fanLevel"], 0);
-    assert_eq!(climate["ventsAuto"], false);
+    assert_eq!(climate[DRIVER], 28.0);
+    assert_eq!(climate[SEAT], 100, "the seat heats in two steps");
+    assert_eq!(climate[FAN_SPEED], 0);
+    assert_eq!(climate[hvac::IsAirDistributionAuto], false);
+    assert_eq!(climate[hvac::IsFrontDefrosterActive], true);
+    assert_eq!(state.values.get(&(WINDOWS[0] + 1)), Some(&Value::Int(1)));
     assert!(
         VENTS
             .iter()
@@ -997,7 +1040,9 @@ fn fuel_and_trip_computer_are_read_only_with_bounded_numbers() {
 fn gauges_reach_the_phone_in_both_units() {
     let mut state = VehicleState::new(false, "9.5.0", "2026-10-15 14:30");
     let gauges = |v: serde_json::Value| v.as_object().cloned().unwrap();
-    let quiet = state.set_gauges(&gauges(serde_json::json!({ "fuelPct": 42 })));
+    let quiet = state.set_gauges(&gauges(
+        serde_json::json!({ p::Powertrain::FuelSystem::RelativeLevel: 42 }),
+    ));
     assert!(
         quiet.is_empty(),
         "nothing goes out before the phone follows"
@@ -1020,12 +1065,12 @@ fn gauges_reach_the_phone_in_both_units() {
         ),
     );
     let answers = state.set_gauges(&gauges(serde_json::json!({
-        "fuelPct": 120,
-        "rangeKm": 380.4,
-        "odometerKm": 123456,
-        "consumptionAvgLPer100Km": 8.1,
-        "speedKph": 50,
-        "rangeFuelKm": "far"
+        p::Powertrain::FuelSystem::RelativeLevel: 120,
+        p::Powertrain::Range: 380_400,
+        p::TraveledDistance: 123_456_000,
+        p::Powertrain::FuelSystem::AverageConsumption: 8.1,
+        p::Speed: 50,
+        p::Powertrain::FuelSystem::Range: "far"
     })));
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0].0, Lane::High);
@@ -1049,10 +1094,12 @@ fn gauges_reach_the_phone_in_both_units() {
         Some(&Value::Int(236))
     );
 
-    let again = state.set_gauges(&gauges(serde_json::json!({ "rangeKm": 380 })));
+    let again = state.set_gauges(&gauges(
+        serde_json::json!({ p::Powertrain::Range: 380_000 }),
+    ));
     assert!(again.is_empty(), "an unchanged reading stays home");
     state.set_gauges(&gauges(
-        serde_json::json!({ "rangeKm": -5, "consumptionLPer100Km": -1 }),
+        serde_json::json!({ p::Powertrain::Range: -5, p::Powertrain::FuelSystem::InstantConsumption: -1 }),
     ));
     assert_eq!(state.values.get(&FUEL_RANGE.km), Some(&Value::Int(0)));
     assert_eq!(state.values.get(&FUEL_EFFICIENCY), Some(&Value::Int(0)));
@@ -1077,7 +1124,7 @@ fn each_wheel_has_its_pressure_and_place() {
         assert_eq!(pressure.range, Some((0.0, 1000.0, 1.0)));
         assert_eq!(pressure.units, Some(KILOPASCALS));
         let place = service.characteristics[1].initial.clone();
-        assert_eq!(place, Some(Value::str(WHEELS[n].1)));
+        assert_eq!(place, Some(Value::str(WHEELS[n])));
         let (pressure_state, sensor_state) =
             (&service.characteristics[2], &service.characteristics[3]);
         assert_eq!(
@@ -1095,9 +1142,9 @@ fn each_wheel_has_its_pressure_and_place() {
 
     let iids = (0..4).map(|n| Value::Int(tire_pressure_iid(n))).collect();
     state.handle(Lane::High, &command("registerRequest", Value::Array(iids)));
-    let gauges = serde_json::json!({ "tirePressure": {
-        "frontLeftKpa": 240.4, "rearRightKpa": 1500, "rearLeftKpa": "flat"
-    } });
+    let gauges = serde_json::json!({
+        signals::TIRES[0]: 240.4, signals::TIRES[3]: 1500, signals::TIRES[2]: "flat"
+    });
     let answers = state.set_gauges(gauges.as_object().unwrap());
     assert_eq!(
         opened(&answers[0].1).get("values"),
@@ -1147,12 +1194,20 @@ fn the_volume_goes_both_ways_in_percent() {
         Lane::High,
         &command("registerRequest", Value::Array(vec![Value::Int(VOLUME)])),
     );
-    let answers = state.set_gauges(serde_json::json!({ "volume": 0.304 }).as_object().unwrap());
+    let answers = state.set_gauges(
+        serde_json::json!({ MEDIA_VOLUME: 30.4 })
+            .as_object()
+            .unwrap(),
+    );
     assert_eq!(
         opened(&answers[0].1).get("values"),
         Some(&by_iid(&[(VOLUME, Value::Int(30))]))
     );
-    state.set_gauges(serde_json::json!({ "volume": 2.0 }).as_object().unwrap());
+    state.set_gauges(
+        serde_json::json!({ MEDIA_VOLUME: 200 })
+            .as_object()
+            .unwrap(),
+    );
     assert_eq!(
         state.volume(),
         Some(1.0),
@@ -1184,7 +1239,7 @@ fn the_volume_goes_both_ways_in_percent() {
         "turning up ends the mute"
     );
     state.handle(Lane::Normal, &command("writeRequest", mute(true)));
-    state.set_gauges(serde_json::json!({ "volume": 0.2 }).as_object().unwrap());
+    state.set_gauges(serde_json::json!({ MEDIA_VOLUME: 20 }).as_object().unwrap());
     assert_eq!(
         state.values.get(&MUTE),
         Some(&Value::Bool(false)),
@@ -1218,8 +1273,13 @@ fn the_volume_goes_both_ways_in_percent() {
         Some(Value::str("Musik")),
         "the other volume names itself"
     );
-    let levels = serde_json::json!({ "navVolume": 0.3, "callVolume": 0.9 });
-    state.set_gauges(levels.as_object().unwrap());
+    let mut levels = StreamLevels {
+        music: 0.5,
+        nav: 0.3,
+        call: 0.9,
+        voice: 0.4,
+    };
+    state.set_stream_levels(levels);
     let volumes = state.volumes();
     assert_eq!(
         volumes[..3],
@@ -1229,11 +1289,8 @@ fn the_volume_goes_both_ways_in_percent() {
     let music = state.characteristic(MUSIC_VOLUME).unwrap().describe();
     assert_eq!(music.get("writable"), Some(&Value::Bool(true)));
     assert_eq!(music.get("maximumValue"), Some(&Value::Int(100)));
-    state.set_gauges(
-        serde_json::json!({ "audioVolume": 0.65 })
-            .as_object()
-            .unwrap(),
-    );
+    levels.music = 0.65;
+    state.set_stream_levels(levels);
     assert_eq!(state.volumes()[3], ("audioVolume", 0.65));
     state.handle(
         Lane::Normal,
@@ -1712,16 +1769,33 @@ fn radio_app_commands_are_answered_and_handed_on() {
         state.take_radio_commands(),
         vec![
             RadioCommand::Tune(RadioBand::Dab, "d220".into()),
-            RadioCommand::Play,
-            RadioCommand::Pause,
-            RadioCommand::Next,
-            RadioCommand::Previous,
-            RadioCommand::Source(RadioBand::Dab),
+            RadioCommand::Play(Source::Dab),
+            RadioCommand::Pause(Source::Dab),
+            RadioCommand::Next(Source::Dab),
+            RadioCommand::Previous(Source::Dab),
+            RadioCommand::Source(Source::Dab),
             RadioCommand::TuneFrequency(94_800),
             RadioCommand::Tune(RadioBand::Fm, "x".into()),
         ]
     );
     assert!(state.take_radio_commands().is_empty());
+}
+
+#[test]
+fn a_play_without_a_source_goes_to_the_last_car_source() {
+    let mut state = VehicleState::new(false, "9.5.0", "2026-10-15 14:30");
+    state.set_radio(&Radio {
+        source: Source::Cd,
+        ..Radio::default()
+    });
+    state.handle(
+        Lane::Normal,
+        &command("controlRequest", by_iid(&[(4360, Value::Null)])),
+    );
+    assert_eq!(
+        state.take_radio_commands(),
+        vec![RadioCommand::Play(Source::Cd)]
+    );
 }
 
 #[test]
@@ -1742,8 +1816,9 @@ fn the_radio_reaches_the_phone_as_updates() {
     let iids = followed.iter().map(|i| Value::Int(*i)).collect();
     state.handle(Lane::High, &command("registerRequest", Value::Array(iids)));
     let radio = Radio {
-        available: true,
+        selected: true,
         dab: RadioSource {
+            available: true,
             stations: vec![
                 RadioStation {
                     id: "d220".into(),
@@ -1765,6 +1840,7 @@ fn the_radio_reaches_the_phone_as_updates() {
             current: Some("d220".into()),
         },
         fm: RadioSource {
+            available: true,
             stations: vec![RadioStation {
                 id: "99100".into(),
                 name: "NDR 2".into(),
@@ -1776,6 +1852,11 @@ fn the_radio_reaches_the_phone_as_updates() {
             current: Some("99100".into()),
         },
         band: RadioBand::Dab,
+        source: Source::Dab,
+        cd: true,
+        aux: false,
+        usb: false,
+        media: false,
         frequency: Some(99_100),
         title: "Lesart".into(),
         artist: "Dlf Kultur".into(),
@@ -1796,10 +1877,13 @@ fn the_radio_reaches_the_phone_as_updates() {
     assert_eq!(value(RADIO_DISABLED), Some(&Value::Bool(false)));
     assert_eq!(value(FM_DISABLED), Some(&Value::Bool(false)));
     assert_eq!(value(FM_FREQUENCY), Some(&Value::Int(99_100)));
-    assert!(
-        value(NOW_PLAYING_SOURCE).is_none(),
-        "DAB was the source already"
+    assert_eq!(value(NOW_PLAYING_SOURCE), Some(&Value::str("DAB")));
+    assert_eq!(
+        state.values.get(&4131),
+        Some(&Value::Bool(false)),
+        "cd present"
     );
+    assert_eq!(state.values.get(&4147), Some(&Value::Bool(true)), "no aux");
     let fm = value(FM_ITEMS).and_then(Value::as_array).unwrap();
     assert_eq!(
         fm[0].get("mediaItemType").and_then(Value::as_str),
@@ -1876,6 +1960,7 @@ fn the_radio_reaches_the_phone_as_updates() {
     );
     let on_fm = Radio {
         band: RadioBand::Fm,
+        source: Source::Fm,
         ..radio
     };
     let switched = state.set_radio(&on_fm);
@@ -1884,6 +1969,409 @@ fn the_radio_reaches_the_phone_as_updates() {
         update.get("values"),
         Some(&by_iid(&[(NOW_PLAYING_SOURCE, Value::str("FM"))]))
     );
+    let left = state.set_radio(&Radio {
+        selected: false,
+        ..on_fm
+    });
+    let update = opened(&left[0].1);
+    let values = update.get("values").and_then(Value::as_dict).unwrap();
+    let value = |iid| {
+        values
+            .iter()
+            .find(|(k, _)| k.as_int() == Some(iid))
+            .map(|(_, v)| v)
+    };
+    assert_eq!(value(NOW_PLAYING_SOURCE), Some(&Value::str("")));
+    assert_eq!(value(NOW_PLAYING_TITLE), Some(&Value::str("")));
+    assert_eq!(value(PLAYBACK_STATE), Some(&Value::Int(PAUSED)));
     assert_eq!(shown(&Value::Data(vec![0; 3])), "3 B");
     assert_eq!(shown(&Value::Array(vec![Value::Null; 5])), "5 items");
+}
+
+fn updated(answers: &[(Lane, Vec<u8>)]) -> Option<Value> {
+    opened(&answers.first()?.1).get("values").cloned()
+}
+
+#[test]
+fn speed_coolant_and_turn_signals_reach_the_phone() {
+    let mut state = VehicleState::new(false, "", "").with_engines(Engines {
+        combustion: Some(Rpm {
+            max: 7000,
+            redline: 6000,
+        }),
+        electric: false,
+    });
+    let iids = [SPEED, SPEED + 1, COOLANT, TURN_SIGNALS, TURN_SIGNALS + 1]
+        .map(Value::Int)
+        .to_vec();
+    state.handle(Lane::High, &command("registerRequest", Value::Array(iids)));
+    let answers = state.set_gauges(
+        serde_json::json!({
+            p::Speed: 100.4,
+            p::Powertrain::CombustionEngine::EngineCoolant::Temperature: 91.26,
+            signals::TURN[0]: true,
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert_eq!(
+        updated(&answers),
+        Some(by_iid(&[
+            (SPEED, Value::Int(100)),
+            (SPEED + 1, Value::Int(62)),
+            (COOLANT, Value::Real(91.0)),
+            (TURN_SIGNALS, Value::Int(SIGNAL_ON)),
+        ]))
+    );
+    let answers = state.set_gauges(serde_json::json!({ HAZARDS: true }).as_object().unwrap());
+    assert_eq!(
+        updated(&answers),
+        Some(by_iid(&[(TURN_SIGNALS + 1, Value::Int(SIGNAL_ON))])),
+        "the hazards light both sides"
+    );
+    let answers = state.set_gauges(
+        serde_json::json!({ HAZARDS: false, signals::TURN[0]: false })
+            .as_object()
+            .unwrap(),
+    );
+    assert_eq!(
+        updated(&answers),
+        Some(by_iid(&[
+            (TURN_SIGNALS, Value::Int(SIGNAL_OFF)),
+            (TURN_SIGNALS + 1, Value::Int(SIGNAL_OFF)),
+        ]))
+    );
+}
+
+#[test]
+fn each_closure_has_its_latch_and_place() {
+    let mut state = VehicleState::new(false, "", "");
+    let closures = state
+        .accessories
+        .iter()
+        .find(|a| a.kind == 0x0D00_0001)
+        .unwrap();
+    assert_eq!(closures.services.len(), CLOSURES.len());
+    for (n, service) in closures.services.iter().enumerate() {
+        assert_eq!(service.kind, 0x1D00_0001);
+        let latch = &service.characteristics[0];
+        assert_eq!((latch.iid, latch.kind), (latch_iid(n), 0x4200_000B));
+        assert!(latch.format == Format::Bool);
+        assert_eq!(latch.initial, Some(Value::Bool(LATCHED)));
+        let place = service.characteristics[1].initial.clone();
+        assert_eq!(place, Some(Value::str(CLOSURES[n])));
+    }
+    let iids = (0..CLOSURES.len())
+        .map(|n| Value::Int(latch_iid(n)))
+        .collect();
+    state.handle(Lane::High, &command("registerRequest", Value::Array(iids)));
+    let answers = state.set_gauges(&vss(serde_json::json!({
+        p::Cabin::Door::Row1::PassengerSide::IsOpen: true,
+        p::Body::Trunk::Rear::IsOpen: false,
+        p::Body::Hood::IsOpen: "open",
+    })));
+    assert_eq!(
+        updated(&answers),
+        Some(by_iid(&[(latch_iid(1), Value::Bool(!LATCHED))])),
+        "a closed trunk is already latched, a word for open changes nothing"
+    );
+    let answers = state.set_gauges(&vss(serde_json::json!({
+        p::Cabin::Door::Row1::PassengerSide::IsOpen: serde_json::Value::Null,
+    })));
+    assert!(answers.is_empty(), "a cleared door keeps its last state");
+
+    let mut right = VehicleState::new(false, "", "").with_right_hand_drive(true);
+    right.set_gauges(&vss(serde_json::json!({
+        p::Cabin::Door::Row1::DriverSide::IsOpen: true,
+        p::Cabin::Door::Row2::PassengerSide::IsOpen: true,
+    })));
+    let open: Vec<usize> = (0..CLOSURES.len())
+        .filter(|n| right.values.get(&latch_iid(*n)) == Some(&Value::Bool(!LATCHED)))
+        .collect();
+    assert_eq!(
+        open,
+        [1, 2],
+        "with the wheel on the right the driver's door is the front right"
+    );
+}
+
+#[test]
+fn an_open_door_a_tyre_warning_or_charging_opens_the_popover() {
+    let content = ClusterContent {
+        panel: "Cluster_Display".into(),
+        zones: [String::new(), "maps://".into()],
+    };
+    let mut state = VehicleState::new(false, "", "").with_cluster_content(Some(&content));
+    let request = request_iid(POPOVER_ZONE);
+    let iids = [POPOVER_ELEMENT + 1, request, request + 1]
+        .map(Value::Int)
+        .to_vec();
+    state.handle(
+        Lane::Normal,
+        &command("registerRequest", Value::Array(iids)),
+    );
+    let mut push = |gauges: serde_json::Value| {
+        state.set_gauges(gauges.as_object().unwrap());
+        [POPOVER_ELEMENT + 1, request, request + 1].map(|iid| state.values.get(&iid).cloned())
+    };
+    let shown = |url| {
+        [
+            Some(Value::str(url)),
+            Some(Value::str(url)),
+            Some(Value::Bool(true)),
+        ]
+    };
+    assert_eq!(
+        push(serde_json::json!({ CHARGING: true })),
+        shown(CHARGING_POPOVER)
+    );
+    assert_eq!(
+        push(serde_json::json!({ p::Cabin::Door::Row2::DriverSide::IsOpen: true })),
+        shown(BODY_POPOVER),
+        "an open door comes first"
+    );
+    assert_eq!(
+        push(serde_json::json!({ TIRE_WARNING: true })),
+        shown(BODY_POPOVER)
+    );
+    assert_eq!(
+        push(serde_json::json!({ p::Cabin::Door::Row2::DriverSide::IsOpen: false })),
+        shown(TIRES_POPOVER)
+    );
+    push(serde_json::json!({ TIRE_WARNING: false }));
+    assert_eq!(
+        push(serde_json::json!({ CHARGING: false })),
+        [
+            Some(Value::str(CHARGING_POPOVER)),
+            Some(Value::str("maps://")),
+            Some(Value::Bool(true)),
+        ],
+        "the release gives the zone its own content back and leaves the element as it was"
+    );
+}
+
+#[test]
+fn without_cluster_content_there_is_no_popover() {
+    let mut state = VehicleState::new(false, "", "");
+    state.set_gauges(serde_json::json!({ CHARGING: true }).as_object().unwrap());
+    assert_eq!(state.popover, None);
+}
+
+#[test]
+fn each_seat_belt_has_its_buckle_warning_and_place() {
+    let mut state = VehicleState::new(false, "", "");
+    let seats = state.accessories.iter().find(|a| a.iid == SEATS).unwrap();
+    assert_eq!(seats.services.len(), BELTS.len());
+    for (n, service) in seats.services.iter().enumerate() {
+        assert_eq!(service.kind, 0x2200_0004);
+        let kinds: Vec<i64> = service.characteristics.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [0x6000_0002, 0x6000_0007, 0x6000_0006, 0x3600_0065]);
+        assert_eq!(service.characteristics[0].iid, buckle_iid(n));
+        let place = service.characteristics[3].initial.clone();
+        assert_eq!(place, Some(Value::str(BELTS[n])));
+    }
+    let iids = (0..BELTS.len())
+        .flat_map(|n| [buckle_iid(n), buckle_iid(n) + 1])
+        .map(Value::Int)
+        .collect();
+    state.handle(Lane::High, &command("registerRequest", Value::Array(iids)));
+    let answers = state.set_gauges(&vss(serde_json::json!({
+        p::Cabin::Seat::Row1::DriverSide::IsBelted: true,
+        p::Cabin::Seat::Row2::Middle::IsBelted: false,
+        p::Cabin::Seat::Row2::Middle::OccupancyStatus: "OCCUPIED",
+        p::Cabin::Seat::Row2::PassengerSide::IsBelted: false,
+        p::Cabin::Seat::Row2::PassengerSide::OccupancyStatus: "EMPTY",
+    })));
+    assert_eq!(
+        updated(&answers),
+        Some(by_iid(&[
+            (buckle_iid(0), Value::Int(LOCKED)),
+            (buckle_iid(0) + 1, Value::Int(BELT_OK)),
+            (buckle_iid(3), Value::Int(UNLOCKED)),
+            (buckle_iid(3) + 1, Value::Int(BELT_WARNING)),
+        ])),
+        "an empty seat without its belt warns of nothing"
+    );
+
+    let mut right = VehicleState::new(false, "", "").with_right_hand_drive(true);
+    right.set_gauges(&vss(serde_json::json!({
+        p::Cabin::Seat::Row1::DriverSide::IsBelted: false,
+    })));
+    assert_eq!(
+        right.values.get(&(buckle_iid(1) + 1)),
+        Some(&Value::Int(BELT_WARNING)),
+        "with the wheel on the right the driver sits front right"
+    );
+}
+
+#[test]
+fn every_path_read_is_a_gauge_path_and_a_vss_signal() {
+    for path in GAUGE_PATHS {
+        assert!(livi_core_proto::vss::signal(path).is_some(), "{path}");
+    }
+    let mut read: Vec<String> = [
+        &signals::GEAR[..],
+        &signals::TURN,
+        &signals::CRUISE,
+        &signals::LANE,
+        &PROXIMITY_LEFT,
+        &PROXIMITY_RIGHT,
+        &CLOSURE_PATHS,
+        &SEAT_PATHS,
+        &signals::TIRES,
+    ]
+    .concat()
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for lhd in [true, false] {
+        for (row, seat) in signals::DOORS {
+            read.push(signals::door(row, seat, lhd));
+        }
+        for (row, seat) in signals::SEATS {
+            read.push(signals::belt(row, seat, lhd));
+            if !signals::driver(row, seat, lhd) {
+                read.push(signals::occupancy(row, seat, lhd));
+            }
+        }
+    }
+    for path in read {
+        assert!(GAUGE_PATHS.contains(&path.as_str()), "{path}");
+    }
+}
+
+#[test]
+fn cluster_signals_follow_the_published_signals() {
+    let mut state = VehicleState::new(false, "", "").with_engines(Engines {
+        combustion: Some(Rpm {
+            max: 6000,
+            redline: 5500,
+        }),
+        electric: true,
+    });
+    let push = |state: &mut VehicleState, json: serde_json::Value| {
+        state.set_gauges(json.as_object().unwrap());
+    };
+    let value = |state: &VehicleState, iid| state.values.get(&iid).cloned();
+    use p::Powertrain::Transmission as gear;
+    push(
+        &mut state,
+        serde_json::json!({
+            p::ADAS::CruiseControl::IsEnabled: true,
+            p::ADAS::CruiseControl::IsActive: true,
+            p::ADAS::CruiseControl::SpeedSet: 120,
+            p::ADAS::SpeedLimiter::IsActive: true,
+            gear::SelectedGear: 3,
+            gear::GearChangeMode: "MANUAL",
+            gear::PerformanceMode: "SPORT",
+            gear::ShiftRecommendation: "DOWN",
+        }),
+    );
+    push(
+        &mut state,
+        serde_json::json!({
+            p::ADAS::LaneDepartureDetection::IsWarning: true,
+            p::ADAS::LaneDepartureDetection::WarningSide: "RIGHT",
+            PROXIMITY_LEFT[0]: true,
+            PROXIMITY_LEFT[1]: true,
+            p::Exterior::AirTemperature: -2.5,
+            p::Safety::RoadIcingState: "RISK",
+            p::Powertrain::CombustionEngine::Speed: 5800,
+        }),
+    );
+    push(
+        &mut state,
+        serde_json::json!({
+            p::Powertrain::TractionBattery::StateOfCharge::Displayed: 4,
+            p::Powertrain::TractionBattery::Temperature::Average: 50,
+            p::Powertrain::TractionBattery::Range: 40_000,
+            p::Powertrain::TractionBattery::Charging::PortSide: "LEFT",
+            p::Powertrain::TractionBattery::PowerState: "BOOST",
+            CURRENT_POWER: -45_000,
+        }),
+    );
+    push(
+        &mut state,
+        serde_json::json!({
+            p::Cabin::Infotainment::HMI::DistanceUnit: "KILOMETERS",
+            p::Cabin::Infotainment::HMI::SpeedUnit: "KILOMETERS_PER_HOUR",
+            p::Cabin::Infotainment::HMI::TemperatureUnit: "C",
+            p::Cabin::Infotainment::HMI::CurrentLanguage: "de",
+        }),
+    );
+    assert_eq!(value(&state, TARGET_SPEED), Some(Value::Int(120)));
+    assert_eq!(value(&state, TARGET_SPEED + 1), Some(Value::Int(75)));
+    assert_eq!(value(&state, TARGET_SPEED + 2), Some(Value::Int(3)));
+    assert_eq!(value(&state, TARGET_SPEED + 3), Some(Value::Bool(true)));
+    assert_eq!(
+        value(&state, TRANSMISSION),
+        Some(Value::Int(i64::from(b'M')))
+    );
+    assert_eq!(value(&state, TRANSMISSION + 1), Some(Value::Int(3)));
+    assert_eq!(value(&state, DRIVE_MODE), Some(Value::Int(2)));
+    assert_eq!(value(&state, DRIVE_MODE + 2), Some(Value::Bool(false)));
+    assert_eq!(value(&state, GEAR_SHIFT), Some(Value::Int(-1)));
+    assert_eq!(value(&state, LANE_KEEP), Some(Value::Int(0)));
+    assert_eq!(value(&state, LANE_KEEP + 1), Some(Value::Int(1)));
+    assert_eq!(value(&state, PROXIMITY), Some(Value::Int(2)));
+    assert_eq!(value(&state, EXTERIOR), Some(Value::Real(-2.5)));
+    assert_eq!(value(&state, EXTERIOR + 1), Some(Value::Int(1)));
+    assert_eq!(value(&state, RPM_STATE), Some(Value::Int(RPM_REDLINE)));
+    assert_eq!(
+        value(&state, BATTERY_LEVEL + 2),
+        Some(Value::Int(CRITICAL_LOW))
+    );
+    assert_eq!(
+        value(&state, BATTERY_TEMPERATURE + 5),
+        Some(Value::Int(HOT))
+    );
+    assert_eq!(
+        value(&state, BATTERY_RANGE.km + 2),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(value(&state, CHARGE_PORT), Some(Value::Int(4)));
+    assert_eq!(value(&state, ENGINE_POWER + 5), Some(Value::Int(5)));
+    assert_eq!(value(&state, DISPLAY_UNITS + 1), Some(Value::Int(1032)));
+    assert_eq!(value(&state, TEMPERATURE_UNIT), Some(Value::Int(CELSIUS)));
+    assert_eq!(value(&state, LANGUAGE), Some(Value::str("de")));
+    assert_eq!(value(&state, DISPLAY_UNITS), Some(Value::Int(KILOMETERS)));
+    assert_eq!(
+        value(&state, DISPLAY_UNITS + 2),
+        Some(Value::Int(LITERS_PER_100_KM))
+    );
+    assert_eq!(value(&state, ENGINE_POWER), Some(Value::Real(45.0)));
+    assert_eq!(value(&state, CHARGE_POWER), Some(Value::Real(0.0)));
+
+    push(
+        &mut state,
+        serde_json::json!({ CHARGING: true, CURRENT_POWER: 11_000 }),
+    );
+    assert_eq!(value(&state, CHARGE_POWER), Some(Value::Real(11.0)));
+    assert_eq!(
+        value(&state, ENGINE_POWER),
+        Some(Value::Real(-11.0)),
+        "power into the battery counts against the drive"
+    );
+    push(
+        &mut state,
+        serde_json::json!({ p::Powertrain::TractionBattery::Charging::PortSide: null }),
+    );
+    assert_eq!(value(&state, CHARGE_PORT), Some(Value::Int(PORT_NONE)));
+
+    push(&mut state, serde_json::json!({ gear::SelectedGear: -1 }));
+    assert_eq!(
+        value(&state, TRANSMISSION),
+        Some(Value::Int(i64::from(b'R')))
+    );
+    push(&mut state, serde_json::json!({ gear::SelectedGear: 3 }));
+    assert_eq!(
+        value(&state, TRANSMISSION),
+        Some(Value::Int(i64::from(b'M'))),
+        "the gear comes back once the car leaves reverse"
+    );
+    push(&mut state, serde_json::json!({ gear::SelectedGear: 0 }));
+    assert_eq!(
+        value(&state, TRANSMISSION),
+        Some(Value::Int(i64::from(b'N')))
+    );
 }

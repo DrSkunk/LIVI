@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use livi_base::checksum::crc32;
+use livi_base::run::{DHCP_LEASES, HOSTAPD_BASE, LED_CONFIG, UPDATE_CONF};
 
 const MAGIC: &[u8; 4] = b"LVCF";
 const VERSION_V1: u16 = 1;
@@ -16,10 +17,7 @@ const V2_ENTRY_LEN: usize = 40;
 const MAX_PAYLOAD: usize = 32 * 1024;
 const MAX_ENTRY: usize = 8 * 1024;
 
-const TMPFS_LED: &str = "/tmp/livi/led.toml";
-const TMPFS_HOSTAPD: &str = "/tmp/livi/hostapd.conf.saved";
 const TMPFS_BT_KEYS: &str = "/tmp/livi/bt-keys";
-const TMPFS_UPDATE: &str = "/tmp/livi/update.conf";
 const TMPFS_RADIO: &str = livi_link_ap::radio::PATH;
 const TMPFS_WLAN_MAC: &str = "/tmp/livi/wlan-mac";
 const DEFAULT_LED: &str = "/etc/livi/led.toml";
@@ -31,6 +29,9 @@ const ENTRY_BT_KEYS: &str = "bt-keys";
 const ENTRY_UPDATE: &str = "update.conf";
 const ENTRY_RADIO: &str = "radio.conf";
 const ENTRY_WLAN_MAC: &str = "wlan-mac";
+const ENTRY_LEASES: &str = "leases";
+
+const LOCK: &str = "/tmp/livi/config.lock";
 
 fn mtd_dev() -> std::io::Result<&'static str> {
     static DEV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -72,12 +73,13 @@ fn cmd_load() -> i32 {
         Ok(entries) => {
             for e in entries {
                 let path = match e.name.as_str() {
-                    ENTRY_LED => TMPFS_LED,
-                    ENTRY_HOSTAPD => TMPFS_HOSTAPD,
+                    ENTRY_LED => LED_CONFIG,
+                    ENTRY_HOSTAPD => HOSTAPD_BASE,
                     ENTRY_BT_KEYS => TMPFS_BT_KEYS,
-                    ENTRY_UPDATE => TMPFS_UPDATE,
+                    ENTRY_UPDATE => UPDATE_CONF,
                     ENTRY_RADIO => TMPFS_RADIO,
                     ENTRY_WLAN_MAC => TMPFS_WLAN_MAC,
+                    ENTRY_LEASES => DHCP_LEASES,
                     _ => {
                         eprintln!("[livid config load] skipping unknown entry {:?}", e.name);
                         continue;
@@ -97,9 +99,9 @@ fn cmd_load() -> i32 {
             eprintln!("[livid config load] not usable ({err}), seeding defaults");
         }
     }
-    seed_if_missing(TMPFS_LED, DEFAULT_LED);
-    seed_if_missing(TMPFS_HOSTAPD, DEFAULT_HOSTAPD);
-    ensure_setting(TMPFS_HOSTAPD, "bridge", "br0");
+    seed_if_missing(LED_CONFIG, DEFAULT_LED);
+    seed_if_missing(HOSTAPD_BASE, DEFAULT_HOSTAPD);
+    ensure_setting(HOSTAPD_BASE, "bridge", "br0");
     0
 }
 
@@ -132,14 +134,17 @@ fn seed_if_missing(target: &str, default: &str) {
 }
 
 fn cmd_save() -> i32 {
+    let lock = fs::File::create(LOCK);
+    let _held = lock.as_ref().map(fs::File::lock);
     let mut entries: Vec<Entry> = Vec::new();
     for (name, path) in [
-        (ENTRY_LED, TMPFS_LED),
-        (ENTRY_HOSTAPD, TMPFS_HOSTAPD),
+        (ENTRY_LED, LED_CONFIG),
+        (ENTRY_HOSTAPD, HOSTAPD_BASE),
         (ENTRY_BT_KEYS, TMPFS_BT_KEYS),
-        (ENTRY_UPDATE, TMPFS_UPDATE),
+        (ENTRY_UPDATE, UPDATE_CONF),
         (ENTRY_RADIO, TMPFS_RADIO),
         (ENTRY_WLAN_MAC, TMPFS_WLAN_MAC),
+        (ENTRY_LEASES, DHCP_LEASES),
     ] {
         match fs::read(path) {
             Ok(data) if !data.is_empty() && data.len() <= MAX_ENTRY => {

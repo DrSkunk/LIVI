@@ -78,12 +78,16 @@ impl Hub {
         self.applied.subscribe()
     }
 
+    #[cfg(test)]
     pub fn apply_pending(&self) -> bool {
         *self.applied.borrow() != self.config()
     }
 
-    pub fn apply(&self) -> Option<(Config, Config)> {
-        let next = self.config();
+    pub fn applied_config(&self) -> Config {
+        self.applied.borrow().clone()
+    }
+
+    pub fn apply(&self, next: Config) -> Option<(Config, Config)> {
         let before = self.applied.borrow().clone();
         if before == next {
             return None;
@@ -125,23 +129,29 @@ impl Hub {
 macro_rules! sections {
     ($then:ident) => {
         $then!(
+            audio "audio",
             cameras "cameras",
+            cd "cd",
             cluster "cluster",
             config "config",
             dab "dab",
             devices "devices",
+            files "files",
             fm "fm",
             front "front",
             games "games",
-            local_music "localMusic",
+            gnss "gnss",
+            interaction "interaction",
+            library "library",
+            line "line",
             mfi "mfi",
             minidsp "minidsp",
             navigation "navigation",
             network "network",
             now_playing "nowPlaying",
             sessions "sessions",
+            signals "signals",
             system "system",
-            telemetry "telemetry",
             update "update",
             video_playback "videoPlayback"
         )
@@ -181,6 +191,7 @@ mod tests {
     use livi_core_proto::frame::Decoder;
     use livi_core_proto::patch::PatchOp;
     use livi_core_proto::state::{Front, PerScreen};
+    use livi_core_proto::vss::paths as p;
     use serde_json::json;
 
     use super::*;
@@ -196,9 +207,10 @@ mod tests {
             front: livi,
             sessions: Default::default(),
             now_playing: Default::default(),
-            local_music: Default::default(),
+            audio: None,
             video_playback: None,
-            telemetry: Default::default(),
+            signals: Default::default(),
+            gnss: Default::default(),
             navigation: Default::default(),
             system: Default::default(),
             devices: Default::default(),
@@ -207,6 +219,11 @@ mod tests {
             dab: Default::default(),
             games: Default::default(),
             fm: Default::default(),
+            line: Default::default(),
+            cd: Default::default(),
+            files: Default::default(),
+            library: Default::default(),
+            interaction: None,
             cameras: Vec::new(),
             mfi: Default::default(),
             minidsp: Default::default(),
@@ -274,7 +291,7 @@ mod tests {
         let hub = hub();
         let (_, mut patches) = hub.welcome();
         hub.update(|s| {
-            s.telemetry.insert("speed".into(), json!(50));
+            s.signals.insert(p::Speed.into(), json!(50));
             s.dab.active = true;
         });
         let FromCore::Patch { rev, ops } = decode(&patches.try_recv().unwrap()) else {
@@ -289,7 +306,7 @@ mod tests {
                     value: json!(true)
                 },
                 PatchOp::Set {
-                    path: vec!["telemetry".into(), "speed".into()],
+                    path: vec!["signals".into(), p::Speed.into()],
                     value: json!(50)
                 },
             ]

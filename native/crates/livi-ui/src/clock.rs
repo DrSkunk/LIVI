@@ -2,6 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
+use std::sync::Mutex;
+
+static OFFSET: Mutex<Option<i32>> = Mutex::new(None);
+
+pub fn set_offset(minutes: Option<i32>) {
+    *OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = minutes;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockTime {
     hour: i32,
@@ -45,10 +53,20 @@ pub fn now() -> std::io::Result<ClockTime> {
     if unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: an all-zero tm is valid, localtime_r only writes into it.
+    // SAFETY: an all-zero tm is valid; both time conversion functions only write into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call.
-    if unsafe { libc::localtime_r(&tv.tv_sec, &mut tm) }.is_null() {
+    let offset = *OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: in each branch both arguments point to valid values for the call.
+    let result = unsafe {
+        match offset {
+            Some(minutes) => libc::gmtime_r(
+                &tv.tv_sec.wrapping_add(libc::time_t::from(minutes) * 60),
+                &mut tm,
+            ),
+            None => libc::localtime_r(&tv.tv_sec, &mut tm),
+        }
+    };
+    if result.is_null() {
         return Err(std::io::Error::last_os_error());
     }
     Ok(ClockTime {
@@ -56,6 +74,18 @@ pub fn now() -> std::io::Result<ClockTime> {
         minute: tm.tm_min,
         second: tm.tm_sec,
     })
+}
+
+pub fn show(d: &crate::DashState<'_>) {
+    let (h, m) = match now() {
+        Ok(t) => (format!("{:02}", t.hour), format!("{:02}", t.minute)),
+        Err(e) => {
+            eprintln!("[ui] cannot read local time: {e}");
+            ("--".into(), "--".into())
+        }
+    };
+    d.set_clock_h(h.into());
+    d.set_clock_m(m.into());
 }
 
 pub fn stamp() -> String {

@@ -163,48 +163,15 @@ pub struct GnssInfo {
     pub timezone: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpsFix {
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub lat: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub lng: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub alt: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub heading: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub speed_ms: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub accuracy_m: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub satellites: Option<f64>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "optional_number"
-    )]
     pub fix_ts: Option<f64>,
 }
 
@@ -308,17 +275,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            serde_json::to_value(&fix).unwrap(),
-            json!({ "lat": 1, "lng": 3, "alt": 500 })
-        );
-        let odd = GpsFix {
-            accuracy_m: Some(f64::NAN),
-            speed_ms: Some(-0.0),
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_string(&odd).unwrap(),
-            r#"{"speedMs":0,"accuracyM":null}"#
+            fix,
+            GpsFix {
+                lat: Some(1.0),
+                lng: Some(3.0),
+                alt: Some(500.0),
+                ..Default::default()
+            }
         );
     }
 }

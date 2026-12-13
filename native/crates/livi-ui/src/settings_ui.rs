@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use livi_core_client::Client;
 use livi_core_proto::message::{Action, MfiFile, Radio as CoreRadio, ToCore};
 use livi_ui_model::i18n::Strings;
+use livi_ui_model::keys::binding_value;
 use livi_ui_model::settings::calibration::{Pattern, set as calibrate, value_at};
 use livi_ui_model::settings::color::{Hsl, from_hsl, hex, rgb, to_hsl};
 use livi_ui_model::settings::custom::files::Wanted;
@@ -17,7 +18,6 @@ use livi_ui_model::settings::custom::icon::icons as icon_patch;
 use livi_ui_model::settings::custom::network::{Join, JoinView};
 use livi_ui_model::settings::custom::{Watch, set_binding};
 use livi_ui_model::settings::node::{CustomPage, Radio};
-use livi_ui_model::settings::restart::{pending, sessions_open};
 use livi_ui_model::settings::schema;
 use livi_ui_model::settings::view::{
     Change, Dialog, Facts, Local, Presence, Row, RowKind as ModelRowKind, Screen, Settings,
@@ -30,7 +30,8 @@ use crate::files_ui::{Browser, Picked};
 use crate::icon_ui::import;
 use crate::icons::icon;
 use crate::{
-    AppWindow, KnobData, Page, PickData, RowData, RowKind, ScreenKind, SettingsState, ToolData,
+    AppWindow, CurvePoint, Focus, FocusZone, KnobData, Page, PickData, RowData, RowKind,
+    ScreenKind, SettingsState, ToolData, WheelData,
 };
 
 mod calibrate_touch;
@@ -39,7 +40,7 @@ mod dialog;
 mod render;
 
 pub use capture::*;
-pub use dialog::*;
+pub use dialog::dialog_buttons;
 use render::*;
 
 const SLIDE_EVERY: Duration = Duration::from_millis(100);
@@ -48,17 +49,16 @@ struct Controller {
     model: Settings,
     stack: Vec<usize>,
     strings: Strings,
-    baseline: Option<Value>,
     hsl: Option<Hsl>,
     last_slide: Option<Instant>,
     rows: Vec<Row>,
-    dialog: Option<Dialog>,
-    dismissed: Option<String>,
     watching: Vec<Watch>,
     capturing: Option<&'static str>,
     browser: Option<Browser>,
+    dialog: Option<Dialog>,
     join: Option<Join>,
     picking: Option<Wanted>,
+    wheels: Option<Vec<usize>>,
 }
 
 thread_local! {
@@ -93,6 +93,15 @@ pub fn depth() -> usize {
     .unwrap_or(0)
 }
 
+pub fn with_strings<R>(f: impl FnOnce(&Strings) -> R) -> R {
+    let mut f = Some(f);
+    match (with(|c| f.take().map(|f| f(&c.strings))).flatten(), f) {
+        (Some(shown), _) => shown,
+        (None, Some(f)) => f(&Strings::new("en")),
+        (None, None) => unreachable!(),
+    }
+}
+
 pub fn tr(key: &str, text: &str) -> String {
     with(|c| c.strings.t(key, text)).unwrap_or_else(|| text.to_string())
 }
@@ -105,9 +114,18 @@ pub fn set_language(lang: &str) {
     let shown = crate::fonts::shown();
     with(|c| {
         if c.strings.lang() != lang || c.strings.scripts() != Some(shown.as_slice()) {
-            c.strings = Strings::readable(lang, &shown);
+            c.strings = strings(lang, &shown);
         }
     });
+}
+
+fn strings(lang: &str, shown: &[[u8; 4]]) -> Strings {
+    let strings = Strings::readable(lang, shown);
+    if cfg!(kms) {
+        strings.without_fetch()
+    } else {
+        strings
+    }
 }
 
 pub fn open_path(ui: &AppWindow, client: &Client, path: &str) {
@@ -203,24 +221,41 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
         *c = Some(Controller {
             model: Settings::new(schema()).with_facts(facts()),
             stack: Vec::new(),
-            strings: Strings::readable(lang, &crate::fonts::shown()),
-            baseline: None,
+            strings: strings(lang, &crate::fonts::shown()),
             hsl: None,
             last_slide: None,
             rows: Vec::new(),
-            dialog: None,
-            dismissed: None,
             watching: Vec::new(),
             capturing: None,
             browser: None,
+            dialog: None,
             join: None,
             picking: None,
+            wheels: None,
         });
     });
     let s = ui.global::<SettingsState>();
     let weak = ui.as_weak();
     calibrate_touch::wire(ui, client);
 
+    s.on_dialog_press({
+        let client = client.clone();
+        move |i| {
+            let action = with(|c| {
+                c.dialog
+                    .as_ref()?
+                    .rows
+                    .get(i as usize)
+                    .filter(|r| r.enabled)?
+                    .action
+                    .clone()
+            })
+            .flatten();
+            if let Some(action) = action {
+                client.act(action);
+            }
+        }
+    });
     s.on_back({
         let (weak, client) = (weak.clone(), client.clone());
         move || {
@@ -250,7 +285,7 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
             if let Some(change) = row.change {
                 act(&weak, &client, |_, _| (vec![change], false));
             }
-            match row.local {
+            match row.local.clone() {
                 Some(Local::Browse(wanted)) => {
                     if crate::system_pick() {
                         with(|c| c.picking = Some(wanted));
@@ -267,6 +302,20 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
                     }
                 }
                 Some(Local::JoinHidden) => open_join(&weak, &client, Join::hidden()),
+                Some(Local::Open(keys)) => {
+                    act(&weak, &client, |c, _| {
+                        if let Some(stack) = c.model.find(keys) {
+                            c.stack = stack;
+                        }
+                        (Vec::new(), false)
+                    });
+                }
+                Some(Local::Back) => act(&weak, &client, |_, _| (Vec::new(), true)),
+                Some(Local::Confirm(ask)) => {
+                    if let Some(ui) = weak.upgrade() {
+                        crate::interaction_ui::confirm(&ui, ask);
+                    }
+                }
                 Some(Local::CalibrateTouch(n)) => {
                     if let Some(ui) = weak.upgrade() {
                         calibrate_touch::start(&ui, &client, n);
@@ -349,33 +398,31 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
             }
         }
     });
-    s.on_dialog_press({
+    s.on_wheel_moved({
         let (weak, client) = (weak.clone(), client.clone());
-        move |i| {
-            act(&weak, &client, |c, _| {
-                let Some(row) = c.dialog.as_ref().and_then(|d| d.rows.get(i as usize)) else {
-                    return (Vec::new(), false);
-                };
-                if !row.enabled {
-                    return (Vec::new(), false);
-                }
-                if row.local == Some(Local::CloseDialog) {
-                    c.dismissed = c.dialog.as_ref().map(|d| d.key.clone());
-                    return (Vec::new(), false);
-                }
-                (
-                    row.action.clone().map(Change::Act).into_iter().collect(),
-                    false,
-                )
+        move |i, n| {
+            let Some(ui) = weak.upgrade() else { return };
+            let wheels = ui.global::<SettingsState>().get_wheels();
+            let (i, n) = (i as usize, n.max(0));
+            let Some(mut w) = wheels.row_data(i) else {
+                return;
+            };
+            let n = n.min(w.items.row_count().saturating_sub(1) as i32);
+            let change = with(|c| {
+                let at = c.wheels.as_mut()?;
+                *at.get_mut(i)? = n as usize;
+                c.model.clock(&c.stack, at)
             })
+            .flatten();
+            w.at = n;
+            wheels.set_row_data(i, w);
+            send(&client, change.into_iter().collect());
         }
     });
     s.on_apply({
         let (weak, client) = (weak.clone(), client.clone());
         move || {
             client.act(Action::ApplySettings);
-            let state = client.mirror().json.clone();
-            with(|c| c.baseline = Some(state["config"].clone()));
             if let Some(ui) = weak.upgrade() {
                 render(&ui, &client);
             }
@@ -545,9 +592,12 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
     s.on_text_commit({
         let (weak, client) = (weak.clone(), client.clone());
         move |text: SharedString| {
-            act(&weak, &client, |c, _| {
-                let change = c.model.text(&c.stack, &text);
+            act(&weak, &client, |c, state| {
+                let change = c.model.text(&c.stack, &text, state);
                 let done = change.is_some();
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<SettingsState>().set_text_invalid(!done);
+                }
                 (change.into_iter().collect(), done)
             });
             if let Some(ui) = weak.upgrade() {
@@ -559,7 +609,8 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
         let (weak, client) = (weak.clone(), client.clone());
         move |text: SharedString| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(change) = with(|c| c.model.text(&c.stack, &text)).flatten() else {
+            let state = client.mirror().json.clone();
+            let Some(change) = with(|c| c.model.text(&c.stack, &text, &state)).flatten() else {
                 ui.global::<SettingsState>().set_color_hex_invalid(true);
                 return;
             };
@@ -596,7 +647,7 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
     s.on_color_slide_done({
         let (weak, client) = (weak.clone(), client.clone());
         move |which, v| {
-            act(&weak, &client, |c, _| {
+            act(&weak, &client, |c, state| {
                 let mut hsl = c.hsl.unwrap_or(Hsl {
                     h: 0.0,
                     s: 0.0,
@@ -610,7 +661,7 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
                 c.hsl = Some(hsl);
                 (
                     c.model
-                        .text(&c.stack, &hex(from_hsl(hsl)))
+                        .text(&c.stack, &hex(from_hsl(hsl)), state)
                         .into_iter()
                         .collect(),
                     false,
@@ -726,38 +777,74 @@ fn facts() -> Facts {
     }
 }
 
-fn set_watch(client: &Client, w: &Watch, on: bool) {
+thread_local! {
+    static CLOCK: slint::Timer = slint::Timer::default();
+}
+
+fn set_watch(ui: &AppWindow, client: &Client, w: &Watch, on: bool) {
     match w {
         Watch::LinkSpeed => client.send(&ToCore::LinkSpeed { on }),
         Watch::Network => client.act(Action::NetworkWatch { on }),
+        Watch::Clock if on => {
+            let (weak, client) = (ui.as_weak(), client.clone());
+            CLOCK.with(|t| {
+                t.start(
+                    slint::TimerMode::Repeated,
+                    std::time::Duration::from_secs(1),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            render(&ui, &client);
+                        }
+                    },
+                )
+            });
+        }
+        Watch::Clock => CLOCK.with(slint::Timer::stop),
         Watch::Act(a) if on => client.act(a.clone()),
         Watch::Act(_) => {}
     }
 }
 
-fn follow_watches(client: &Client, now: Vec<Watch>) {
+fn follow_watches(ui: &AppWindow, client: &Client, now: Vec<Watch>) {
     let before = with(|c| std::mem::replace(&mut c.watching, now.clone())).unwrap_or_default();
     for w in before.iter().filter(|w| !now.contains(w)) {
-        set_watch(client, w, false);
+        set_watch(ui, client, w, false);
     }
     for w in now.iter().filter(|w| !before.contains(w)) {
-        set_watch(client, w, true);
+        set_watch(ui, client, w, true);
     }
 }
 
 pub fn render(ui: &AppWindow, client: &Client) {
     let state = client.mirror().json.clone();
-    with(|c| render_screen(c, &ui.global::<SettingsState>(), &state));
+    let s = ui.global::<SettingsState>();
+    let had = s.get_show_apply();
+    with(|c| render_screen(c, &s, &state));
+    keep_focus(ui, had, s.get_show_apply());
     let now = with(|c| c.model.watches(&c.stack)).unwrap_or_default();
-    follow_watches(client, now);
+    follow_watches(ui, client, now);
 }
 
-pub fn leave(client: &Client) {
+fn keep_focus(ui: &AppWindow, had: bool, has: bool) {
+    let f = ui.global::<Focus>();
+    if had == has || ui.get_page() != Page::Settings || f.get_zone() != FocusZone::Main {
+        return;
+    }
+    let apply = i32::from(ui.global::<SettingsState>().get_can_back());
+    let at = f.get_main_index();
+    if has && at >= apply {
+        f.set_main_index(at + 1);
+    } else if !has && at > apply {
+        f.set_main_index(at - 1);
+    }
+}
+
+pub fn leave(ui: &AppWindow, client: &Client) {
     with(|c| {
         c.browser = None;
         c.join = None;
     });
-    follow_watches(client, Vec::new());
+    follow_watches(ui, client, Vec::new());
 }
 
 #[cfg(test)]

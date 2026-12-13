@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use livi_output_proto::ops::*;
 use livi_output_proto::{Framer, encode_reply as frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -38,6 +38,7 @@ pub enum OutputEvent {
         stream: u32,
         ms: u32,
     },
+    AudioHeard(Option<livi_output_proto::audio::AudioInfo>),
     Spectrum {
         bands: Vec<f32>,
     },
@@ -47,6 +48,10 @@ pub enum OutputEvent {
     },
     Cameras {
         list: Vec<livi_output_proto::CameraSeen>,
+    },
+    FileTags {
+        stream: u32,
+        tags: livi_output_proto::audio::FileTags,
     },
 }
 
@@ -96,6 +101,8 @@ struct State {
     accept_task: Option<tokio::task::JoinHandle<()>>,
     tap: bool,
     cameras: bool,
+    muted: bool,
+    eq: Vec<u8>,
 }
 
 struct Inner {
@@ -104,6 +111,7 @@ struct Inner {
     launch: Mutex<Option<Launch>>,
     state: Mutex<State>,
     events: broadcast::Sender<OutputEvent>,
+    sounding: watch::Sender<HashSet<u32>>,
     next_id: AtomicU32,
     next_conn: AtomicU64,
     feed_lock: tokio::sync::Mutex<()>,
@@ -125,11 +133,22 @@ impl Output {
                 launch: Mutex::new(None),
                 state: Mutex::new(State::default()),
                 events,
+                sounding: watch::Sender::new(HashSet::new()),
                 next_id: AtomicU32::new(0x7b00_0000),
                 next_conn: AtomicU64::new(0),
                 feed_lock: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    pub fn sounding(&self) -> watch::Receiver<HashSet<u32>> {
+        self.inner.sounding.subscribe()
+    }
+
+    pub fn set_sounding(&self, id: u32, on: bool) {
+        self.inner
+            .sounding
+            .send_if_modified(|s| if on { s.insert(id) } else { s.remove(&id) });
     }
 
     pub fn set_launch(&self, launch: Launch) {
@@ -294,6 +313,12 @@ impl Output {
                 if st.cameras {
                     let _ = tx.send(frame(OP_CAMERAS_WATCH, 0, &[]));
                 }
+                if st.muted {
+                    let _ = tx.send(frame(OP_AUDIO_MUTE, 0, &[1]));
+                }
+                if !st.eq.is_empty() {
+                    let _ = tx.send(frame(OP_AUDIO_EQ, 0, &st.eq));
+                }
                 for queued in st.queue.drain(..) {
                     let _ = tx.send(queued);
                 }
@@ -409,9 +434,21 @@ impl Output {
                     ms: u32_at(0),
                 });
             }
+            REPLY_AUDIO_INFO => {
+                let info = livi_output_proto::audio::parse_audio_info(rest);
+                let _ = self.inner.events.send(OutputEvent::AudioHeard(info));
+            }
             REPLY_CAMERAS => {
                 let list = livi_output_proto::parse_cameras_body(rest);
                 let _ = self.inner.events.send(OutputEvent::Cameras { list });
+            }
+            REPLY_FILE_TAGS => {
+                if let Some(tags) = livi_output_proto::audio::parse_file_tags(rest) {
+                    let _ = self
+                        .inner
+                        .events
+                        .send(OutputEvent::FileTags { stream: id, tags });
+                }
             }
             REPLY_URL_STATUS => {
                 if let Some(status) = livi_output_proto::parse_url_status(rest) {
@@ -516,6 +553,11 @@ impl Output {
         self.send(frame(OP_AUDIO_DATA, stream, samples));
     }
 
+    pub fn play_file(&self, stream: u32, uri: &str, from: f64) {
+        let rest = livi_output_proto::audio::file_body(from, uri);
+        self.send(frame(OP_FILE_OPEN, stream, &rest));
+    }
+
     pub fn set_visualizer_tap(&self, on: bool) {
         let connected = {
             let mut st = self.state();
@@ -562,11 +604,35 @@ impl Output {
         }
     }
 
+    pub fn set_audio_muted(&self, muted: bool) {
+        let connected = {
+            let mut st = self.state();
+            st.muted = muted;
+            st.out.is_some()
+        };
+        if connected {
+            self.send(frame(OP_AUDIO_MUTE, 0, &[u8::from(muted)]));
+        }
+    }
+
+    pub fn set_audio_eq(&self, profile: Option<&livi_output_proto::eq::Profile>) {
+        let body = livi_output_proto::eq::encode(profile);
+        let connected = {
+            let mut st = self.state();
+            st.eq = body.clone();
+            st.out.is_some()
+        };
+        if connected {
+            self.send(frame(OP_AUDIO_EQ, 0, &body));
+        }
+    }
+
     pub fn set_audio_active(&self, stream: u32, active: bool) {
         self.send(frame(OP_AUDIO_ACTIVE, stream, &[u8::from(active)]));
     }
 
     pub fn close_audio(&self, stream: u32) {
+        self.set_sounding(stream, false);
         self.state().audio_waiters.remove(&stream);
         self.send(frame(OP_AUDIO_STOP, stream, &[]));
     }
@@ -606,6 +672,7 @@ impl Output {
     }
 
     pub fn play_url(&self, plane: u32, url: &str, audio_device: &str) {
+        self.set_sounding(plane, true);
         self.send(frame(
             OP_PLAY_URL,
             plane,
@@ -626,6 +693,7 @@ impl Output {
     }
 
     pub fn stop(&self, plane: u32) {
+        self.set_sounding(plane, false);
         self.send(frame(OP_STOP, plane, &[]));
     }
 }
@@ -635,7 +703,17 @@ fn log_file(path: &std::path::Path) -> Option<std::fs::File> {
     std::fs::File::create(path).ok()
 }
 
+pub fn board_codecs() -> Option<livi_output_proto::Probe> {
+    let line = std::env::var("LIVI_CODECS").ok()?;
+    line.parse()
+        .inspect_err(|e| eprintln!("[core] LIVI_CODECS unreadable: {e}"))
+        .ok()
+}
+
 pub async fn probe_codecs(launch: &Launch) -> Option<livi_output_proto::Probe> {
+    if let Some(codecs) = board_codecs() {
+        return Some(codecs);
+    }
     let launch = match launch {
         Launch::Process(process) => process,
         Launch::InProcess(host) => {
@@ -856,9 +934,11 @@ mod tests {
             clock_rate: 48000,
             channels: 1,
             latency_ms: 1000,
-            realtime: true,
+            realtime: Some(true),
             fed: false,
+            paced: false,
             device: "sink".into(),
+            resend_port: 0,
         };
         let open = tokio::spawn({
             let gst = gst.clone();
@@ -866,10 +946,10 @@ mod tests {
         });
         let req = fake.next().await;
         assert_eq!(
-            &req.rest[..12],
-            &[1, 100, 0x80, 0xbb, 0, 0, 1, 0xe8, 3, 0, 0, 1]
+            &req.rest[..14],
+            &[1, 100, 0x80, 0xbb, 0, 0, 1, 0xe8, 3, 0, 0, 5, 0, 0]
         );
-        assert_eq!(&req.rest[44..], b"sink");
+        assert_eq!(&req.rest[46..], b"sink");
         fake.reply(REPLY_AUDIO_PORTS, req.id, &[0x10, 0x27, 0x11, 0x27])
             .await;
         assert_eq!(open.await.unwrap(), (req.id, 10000, 10001));

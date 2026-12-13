@@ -56,9 +56,16 @@ impl Broadcaster {
     }
 }
 
+#[cfg(feature = "bluez")]
+pub type Bus = zbus::Connection;
+
+#[cfg(not(feature = "bluez"))]
+#[derive(Clone, Debug)]
+pub enum Bus {}
+
 #[derive(Clone)]
 pub struct Bluez {
-    pub bus: zbus::Connection,
+    pub bus: Bus,
     pub adapter: String,
     pub bt_mac: [u8; 6],
 }
@@ -71,6 +78,7 @@ pub struct LiviSockConfig {
     pub disconnect: Option<DropLink>,
     pub targets: Option<PushTargets>,
     pub cp_live: Option<CpFactory>,
+    pub bt_mac_live: Option<fn() -> Option<[u8; 6]>>,
 }
 
 pub type DropLink = Arc<dyn Fn(String) -> Result<(), BtError> + Send + Sync>;
@@ -135,10 +143,14 @@ where
                 return Ok(());
             }
             println!("[cp-sock] tunnel up (cid={cid}, btMac={shown})");
-            let cfg = match &bluez {
-                Some(bluez) => LiviSockConfig {
+            let bt_mac = match &bluez {
+                Some(bluez) => Some(bluez.bt_mac),
+                None => cfg.bt_mac_live.and_then(|ask| ask()),
+            };
+            let cfg = match bt_mac {
+                Some(bt_mac) => LiviSockConfig {
                     identity: Identity {
-                        bt_mac: bluez.bt_mac,
+                        bt_mac,
                         ..cfg.identity
                     },
                     ..cfg
@@ -212,6 +224,13 @@ where
                 err_json(&format!("no wired session for {udid:?}"))
             }
         }
+        CpRequest::StartWireless(mac) => {
+            if state.start_wireless_again(&mac) {
+                ok_json()
+            } else {
+                err_json(&format!("no bluetooth session for {mac:?}"))
+            }
+        }
         CpRequest::ResetWired(udid) => {
             if state.reset_wired(&udid) {
                 println!("[cp-sock] reset-wired: {udid} gets a USB reset");
@@ -239,7 +258,7 @@ fn run_tunnel<A>(
     };
     let fd: OwnedFd = std_stream.into();
     let link_cfg = LinkConfig {
-        max_outgoing: 4,
+        max_outstanding: 4,
         control_version: 2,
         zero_ack: true,
         ..LinkConfig::default()
@@ -274,7 +293,7 @@ pub fn run_bluetooth<A>(
     link: impl FnOnce(LinkConfig) -> (LinkChannel, ArtworkRx),
     auth: A,
     identity: Identity,
-    cp: CpConfig,
+    mut cp: CpConfig,
     bcast: Broadcaster,
     state: Arc<HelperState>,
     peer: String,
@@ -287,16 +306,19 @@ pub fn run_bluetooth<A>(
     }
     println!("[bt] phone connected mac={peer}");
     let (channel, art_rx) = link(LinkConfig {
-        max_outgoing: 4,
+        max_outstanding: 4,
         control_version: 2,
         ..LinkConfig::default()
     });
     let (tx, rx) = mpsc::channel(64);
+    let again = state.wireless_started(&peer);
+    cp.start_again = Some(again.clone());
     let accessory = run_accessory(channel, auth, identity, cp, tx, state.vehicle_feed());
     tokio::spawn(async move {
         state.link_up(&peer);
         accessory.await;
         state.link_down(&peer);
+        state.wireless_ended(&peer, &again);
     });
     let ident: SharedTag = Default::default();
     tokio::spawn(pump_events_for(
@@ -375,11 +397,13 @@ pub async fn pump_events_for(
     }
 }
 
-pub async fn device_disconnect(
-    bus: &zbus::Connection,
-    adapter: &str,
-    mac: &str,
-) -> Result<(), BtError> {
+#[cfg(not(feature = "bluez"))]
+pub async fn device_disconnect(bus: &Bus, _adapter: &str, _mac: &str) -> Result<(), BtError> {
+    match *bus {}
+}
+
+#[cfg(feature = "bluez")]
+pub async fn device_disconnect(bus: &Bus, adapter: &str, mac: &str) -> Result<(), BtError> {
     let path = format!(
         "/org/bluez/{}/dev_{}",
         adapter,

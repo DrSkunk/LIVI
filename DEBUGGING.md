@@ -46,7 +46,7 @@ LIVI_GST_DEBUG=1 ./LIVI*.AppImage
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `LIVI_GST_DEBUG=1`          | GStreamer debug logging with Pi-tuned categories (`v4l2codecs-decoder:6,v4l2codecs-h265dec:6,waylandsink:5,wl_dmabuf:6`). Any other value is used verbatim as the GStreamer debug string, for example `LIVI_GST_DEBUG="waylandsink:6"` or `LIVI_GST_DEBUG="*:5"`. |
 | `LIVI_GST_SWDEC=1`          | Force software decoding (avdec_*), bypassing the hardware decoder. Use it to tell a broken hardware decoder apart from a broken stream.                                                                                                                           |
-| `LIVI_GST_SINK=<element>`   | Override the video sink (default `waylandsink` on Linux).                                                                                                                                                                                                         |
+| `LIVI_GST_SINK=<element>`   | Override the video sink (default `waylandsink` on Linux, `glimagesink` on macOS, which gets GL memory).                                                                                                                                                           |
 | `LIVI_GST_PRELOAD=<lib.so>` | LD_PRELOAD a library into the livi-output child only.                                                                                                                                                                                                             |
 
 ### Compositor and Wayland
@@ -64,7 +64,7 @@ LIVI_GST_DEBUG=1 ./LIVI*.AppImage
 | `LIVI_NO_UI=1`                | Run livi-core without starting the UI.                                                        |
 | `LIVI_UI_CMD=<command>`       | Start this shell command as the UI instead.                                                   |
 | `LIVI_UI_SIZE=<w>x<h>`        | Open the UI window at this size, e.g. `320x200`.                                              |
-| `LIVI_UI_PAGE=<page>`         | Open the UI on `projection`, `media`, `clock`, `telemetry`, `games`, `minidsp` or `settings`. |
+| `LIVI_UI_PAGE=<page>`         | Open the UI on `projection`, `media`, `clock`, `dashboard`, `games`, `minidsp` or `settings`. |
 | `LIVI_UI_SETTINGS=<path>`     | With the settings page, open this settings path, e.g. `general/connections`.                  |
 | `LIVI_UI_SNAPSHOT=<file.png>` | Save a picture of the UI window 3 s after start, `LIVI_UI_SNAPSHOT_MS` sets another wait.     |
 | `LIVI_UI_STATE=<file.json>`   | Show this core state without a core, e.g. `native/crates/livi-ui/fixtures/dab.json`.          |

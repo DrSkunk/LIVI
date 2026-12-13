@@ -4,6 +4,7 @@
 
 import { Theme, Ui } from "../theme.slint";
 import { Metrics } from "metrics.slint";
+import { Focus, FocusZone } from "../focus.slint";
 
 export component RowButton inherits Rectangle {
     in property <string> text;
@@ -13,6 +14,7 @@ export component RowButton inherits Rectangle {
     callback clicked();
 
     property <bool> lit: touch.has-hover || touch.pressed || root.focused;
+    property <bool> filled: root.focused || (!root.outlined && Focus.zone != FocusZone.main);
 
     // COMAND: outlined = bevelled hardware key, filled = lit amber key.
     property <bool> key: Theme.comand && root.outlined;
@@ -22,10 +24,10 @@ export component RowButton inherits Rectangle {
     height: Theme.comand ? 42px : 36px;
     border-radius: Theme.comand ? Theme.radius : 4px;
     opacity: root.enabled ? 1 : (Theme.comand ? 0.35 : 0.45);
-    background: root.key ? Theme.key : root.key-lit ? Theme.key-lit : root.outlined ? (root.lit ? Theme.primary.with-alpha(0.08) : transparent) : Theme.primary;
-    border-width: root.outlined || Theme.comand ? 1px : 0;
+    background: root.key ? Theme.key : root.key-lit ? Theme.key-lit : root.filled ? Theme.primary : (root.lit ? Theme.primary.with-alpha(0.08) : transparent);
+    border-width: root.filled && !Theme.comand ? 0 : 1px;
     border-color: root.key ? (root.lit ? Theme.primary : Theme.key-edge) : root.key-lit ? Theme.key-lit-edge : Theme.primary.with-alpha(0.5);
-    drop-shadow-blur: Theme.comand ? (root.lit || root.key-lit ? 12px : 0) : (!root.outlined && root.lit ? 16px : 0);
+    drop-shadow-blur: Theme.comand ? (root.lit || root.key-lit ? 12px : 0) : (root.filled && root.lit ? 16px : 0);
     drop-shadow-color: Theme.comand ? Theme.primary.with-alpha(root.key-lit ? 0.2 : 0.13) : Theme.highlight.with-alpha(0.55);
     if Theme.comand: Rectangle {
         x: 1px;
@@ -44,7 +46,7 @@ export component RowButton inherits Rectangle {
         font-size: 14px;
         font-weight: Theme.comand ? 600 : 500;
         letter-spacing: Theme.tracking-wide;
-        color: root.key ? (root.lit ? Theme.highlight : Theme.text) : root.key-lit ? Theme.key-lit-text : root.outlined ? Theme.primary : #000000de;
+        color: root.key ? (root.lit ? Theme.highlight : Theme.text) : root.key-lit ? Theme.key-lit-text : root.filled ? #000000de : Theme.primary;
     }
     touch := TouchArea {
         enabled: root.enabled;

@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,13 +21,16 @@ const RADIO_POLL: Duration = Duration::from_millis(500);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(250);
 const WATCH_RETRY: Duration = Duration::from_secs(1);
+const HOST_BACK: Duration = Duration::from_secs(3);
+
+static HOSTS: AtomicUsize = AtomicUsize::new(0);
 
 const HOSTAPD: &str = "/usr/sbin/hostapd";
 const IFACE: &str = "wlan0";
 const BT: &str = "hci0";
-const BT_MAC: &str = "/tmp/livi/bt-mac";
 const BT_DEV: u16 = 0;
 const LIVI_RADIO: &str = "/usr/bin/livi-radio";
+const TELNETD: &str = "telnetd";
 
 pub type OnSave = Box<dyn Fn() + Send + Sync>;
 
@@ -79,11 +83,13 @@ enum Cmd<'a> {
     On,
     Off,
     Bt(bool),
+    Shell(bool),
+    Gateway(&'a str),
     Empty,
     Unknown(&'a str),
 }
 
-pub fn serve<S: std::io::Read + Write>(io: &mut S, ap: &Mutex<Ap>) {
+pub fn serve<S: std::io::Read + Write>(io: &mut S, ap: &Mutex<Ap>, gone: impl Fn() -> bool) {
     let mut reader = BufReader::new(io);
     let mut wanted = Wanted::default();
     let mut line = String::new();
@@ -129,7 +135,15 @@ pub fn serve<S: std::io::Read + Write>(io: &mut S, ap: &Mutex<Ap>) {
             }
             Cmd::Deauth => format!("deauth {}\nok\n", deauth()),
             Cmd::Watch => {
-                watch(reader.get_mut());
+                HOSTS.fetch_add(1, Ordering::SeqCst);
+                watch(reader.get_mut(), &gone);
+                HOSTS.fetch_sub(1, Ordering::SeqCst);
+                std::thread::sleep(HOST_BACK);
+                let mut ap = held(ap);
+                if HOSTS.load(Ordering::SeqCst) == 0 && running() {
+                    stop(&mut ap);
+                    println!("[wifid] host gone, access point down until the next apply");
+                }
                 return;
             }
             Cmd::Save => match save(&held(ap)) {
@@ -149,6 +163,14 @@ pub fn serve<S: std::io::Read + Write>(io: &mut S, ap: &Mutex<Ap>) {
                     Err(e) => format!("error {e}\n"),
                 }
             }
+            Cmd::Shell(up) => match shell(up) {
+                Ok(()) => "ok\n".into(),
+                Err(e) => format!("error {e}\n"),
+            },
+            Cmd::Gateway(text) => match gateway(text) {
+                Ok(()) => "ok\n".into(),
+                Err(e) => format!("error {e}\n"),
+            },
             Cmd::Empty => continue,
             Cmd::Unknown(what) => format!("error unknown command {what}\n"),
         };
@@ -173,17 +195,58 @@ fn command(line: &str) -> Cmd<'_> {
         "watch" => Cmd::Watch,
         "on" => Cmd::On,
         "off" => Cmd::Off,
+        "gateway" => Cmd::Gateway(rest.trim()),
         "bt" => match rest.trim() {
             "on" => Cmd::Bt(true),
             "off" => Cmd::Bt(false),
             _ => Cmd::Unknown(line),
         },
         "set" => match rest.split_once(' ') {
+            Some(("shell", "on")) => Cmd::Shell(true),
+            Some(("shell", "off")) => Cmd::Shell(false),
+            Some(("shell", _)) => Cmd::Unknown(line),
             Some((key, value)) => Cmd::Set(key, value),
             None => Cmd::Unknown(line),
         },
         _ => Cmd::Unknown(head),
     }
+}
+
+fn gateway(text: &str) -> Result<(), String> {
+    use livi_base::run::GATEWAY;
+    if text == "off" {
+        let _ = std::fs::remove_file(GATEWAY);
+        return Ok(());
+    }
+    livi_base::fs::write_atomic(std::path::Path::new(GATEWAY), text, livi_base::fs::SHARED)
+        .map_err(|e| format!("{GATEWAY}: {e}"))
+}
+
+fn shell(up: bool) -> Result<(), String> {
+    let running = Command::new("pidof")
+        .arg(TELNETD)
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if up == running {
+        return Ok(());
+    }
+    let status = if up {
+        Command::new(TELNETD)
+            .args(["-l", "/bin/sh", "-p", "23"])
+            .status()
+    } else {
+        Command::new("killall").arg(TELNETD).status()
+    }
+    .map_err(|e| format!("{TELNETD}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "{TELNETD} {}: {status}",
+            if up { "start" } else { "stop" }
+        ));
+    }
+    println!("[wifid] shell {}", if up { "on :23" } else { "off" });
+    Ok(())
 }
 
 fn held(ap: &Mutex<Ap>) -> MutexGuard<'_, Ap> {
@@ -376,7 +439,7 @@ fn deauth() -> usize {
     }
 }
 
-fn watch<W: Write>(out: &mut W) {
+fn watch<W: Write>(out: &mut W, gone: &impl Fn() -> bool) {
     let ctrl = hostapd::ctrl(IFACE);
     loop {
         let attached = hostapd::watch(&ctrl, |station| {
@@ -385,9 +448,9 @@ fn watch<W: Write>(out: &mut W) {
                 Some(Station::Left(mac)) => format!("left {mac}\n"),
                 None => "\n".to_string(),
             };
-            out.write_all(line.as_bytes()).is_ok()
+            !gone() && out.write_all(line.as_bytes()).is_ok()
         });
-        if attached.is_ok() || out.write_all(b"\n").is_err() {
+        if attached.is_ok() || gone() || out.write_all(b"\n").is_err() {
             return;
         }
         std::thread::sleep(WATCH_RETRY);
@@ -402,6 +465,9 @@ fn off(ap: &mut Ap) {
 fn bluetooth(up: bool) -> Result<(), String> {
     if !up {
         livi_radio("bt-off", "btd would not stop")?;
+        if let Err(e) = livi_link_hci::reset() {
+            eprintln!("[wifid] {BT} reset: {e}");
+        }
         return livi_link_hci::hci::down(BT_DEV)
             .map_err(|e| format!("{BT} would not go down: {e}"));
     }
@@ -481,7 +547,7 @@ fn status(ap: &Ap) -> String {
         out.push_str(&format!("mac {}\n", mac.trim()));
     }
     if let Ok(mac) = std::fs::read_to_string(format!("/sys/class/bluetooth/{BT}/address"))
-        .or_else(|_| std::fs::read_to_string(BT_MAC))
+        .or_else(|_| std::fs::read_to_string(livi_base::run::BT_MAC))
     {
         out.push_str(&format!("btmac {}\n", mac.trim()));
     }
@@ -633,6 +699,17 @@ mod tests {
     fn deauth_and_watch_are_commands() {
         assert!(matches!(command("deauth"), Cmd::Deauth));
         assert!(matches!(command("watch"), Cmd::Watch));
+    }
+
+    #[test]
+    fn the_shell_is_switched_on_its_own_and_only_on_or_off() {
+        assert!(matches!(command("set shell on"), Cmd::Shell(true)));
+        assert!(matches!(command("set shell off"), Cmd::Shell(false)));
+        assert!(matches!(command("set shell yes"), Cmd::Unknown(_)));
+        assert!(matches!(
+            command("set ssid shell"),
+            Cmd::Set("ssid", "shell")
+        ));
     }
 
     #[test]

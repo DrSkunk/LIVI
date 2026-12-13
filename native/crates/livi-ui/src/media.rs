@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 
 use base64::Engine;
-use livi_core_proto::state::{LocalMusicEntryKind, MusicSyncPhase, Protocol, State};
+use livi_core_proto::state::{NowPlaying, Player, State};
 use livi_ui_model::media::{Radio, Station, dab, fm};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
-const EMPTY: &str = "—";
+pub(crate) const EMPTY: &str = "—";
 
 pub type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -24,60 +24,18 @@ pub struct MediaView {
     pub can_seek: bool,
     pub artwork: Option<Option<Pixels>>,
     artwork_raw: Option<Option<String>>,
+    pub track_art: Option<Option<(Player, Pixels)>>,
+    track_raw: Option<Option<(Player, String)>>,
     pub session: String,
-    pub local_music: LocalMusicView,
-}
-
-#[derive(Clone)]
-pub struct LocalMusicRow {
-    pub id: String,
-    pub label: String,
-    pub kind: String,
-}
-
-#[derive(Clone, Default)]
-pub struct LocalMusicView {
-    pub active: bool,
-    pub browsing: bool,
-    pub folder_name: String,
-    pub parent: Option<String>,
-    pub entries: Vec<LocalMusicRow>,
-    pub error: String,
-    pub eject_device: String,
-    pub ejecting: bool,
-    pub sync_phase: String,
-    pub sync_code: String,
-    pub sync_verification: String,
-    pub sync_website: String,
-    pub sync_last_file: String,
-    pub sync_error: String,
-}
-
-fn kind_name(kind: LocalMusicEntryKind) -> String {
-    match kind {
-        LocalMusicEntryKind::Folder => "folder",
-        LocalMusicEntryKind::Playlist => "playlist",
-        LocalMusicEntryKind::Track => "track",
-    }
-    .into()
-}
-
-fn phase_name(phase: MusicSyncPhase) -> String {
-    match phase {
-        MusicSyncPhase::Idle => "idle",
-        MusicSyncPhase::Starting => "starting",
-        MusicSyncPhase::Pairing => "pairing",
-        MusicSyncPhase::Pending => "pending",
-        MusicSyncPhase::Connected => "connected",
-        MusicSyncPhase::Error => "error",
-    }
-    .into()
 }
 
 impl MediaView {
     pub fn decode(&mut self) {
         if let Some(raw) = self.artwork_raw.take() {
             self.artwork = Some(raw.as_deref().and_then(decode));
+        }
+        if let Some(raw) = self.track_raw.take() {
+            self.track_art = Some(raw.and_then(|(p, a)| Some((p, decode(&a)?))));
         }
     }
 }
@@ -87,6 +45,7 @@ pub struct RadioView {
     pub radio: Radio,
     pub logos: Vec<Option<Pixels>>,
     pub tuned_logo: Option<Pixels>,
+    pub slide: Option<Pixels>,
 }
 
 #[derive(Clone)]
@@ -97,10 +56,13 @@ pub struct Radios {
 
 #[derive(Default)]
 pub struct MediaReader {
+    phone: NowPlaying,
     artwork: Option<String>,
+    track_artwork: Option<(Player, String)>,
     logos: HashMap<String, Option<Pixels>>,
     last_radio: Option<(Radio, Radio)>,
     shown_logos: [ShownLogos; 2],
+    slide: Option<(String, Option<Pixels>)>,
 }
 
 #[derive(Default)]
@@ -115,33 +77,25 @@ fn text_or_dash(v: Option<String>) -> String {
 
 impl MediaReader {
     pub fn read(&mut self, state: &State) -> MediaView {
-        let now = state.now_playing.clone();
         let sessions = state.sessions;
-        let local = &state.local_music;
-        let text = |v: &Option<String>| v.clone().unwrap_or_default();
-        let local_music = LocalMusicView {
-            active: local.active,
-            browsing: local.browsing,
-            folder_name: text(&local.folder_name),
-            parent: local.parent.clone(),
-            entries: local
-                .entries
-                .iter()
-                .map(|entry| LocalMusicRow {
-                    id: entry.id.clone(),
-                    label: entry.label.clone(),
-                    kind: kind_name(entry.kind),
-                })
-                .collect(),
-            error: text(&local.error),
-            eject_device: text(&local.eject_device),
-            ejecting: local.ejecting,
-            sync_phase: phase_name(local.sync.phase),
-            sync_code: text(&local.sync.code),
-            sync_verification: text(&local.sync.verification),
-            sync_website: text(&local.sync.website),
-            sync_last_file: text(&local.sync.last_file),
-            sync_error: text(&local.sync.error),
+        let local = state
+            .now_playing
+            .player
+            .filter(|p| matches!(p, Player::Cd | Player::Files))
+            .map(|p| state.now_playing.artwork.clone().map(|a| (p, a)));
+        let track_raw = local
+            .filter(|l| *l != self.track_artwork)
+            .inspect(|l| self.track_artwork.clone_from(l));
+        let now = match state.now_playing.player {
+            None | Some(Player::Phone) => {
+                self.phone = state.now_playing.clone();
+                self.phone.clone()
+            }
+            Some(_) if sessions.active.is_none() => NowPlaying::default(),
+            Some(_) => NowPlaying {
+                playing: Some(false),
+                ..self.phone.clone()
+            },
         };
         let artwork_raw = (now.artwork != self.artwork).then(|| {
             self.artwork = now.artwork.clone();
@@ -155,11 +109,11 @@ impl MediaReader {
             duration_ms: now.duration_ms.unwrap_or(0.0),
             elapsed_ms: now.elapsed_ms,
             playing: now.playing.unwrap_or(false),
-            can_seek: matches!(sessions.active, Some(Protocol::Carplay | Protocol::Airplay))
-                || local_music.active,
+            can_seek: now.can.seek,
             artwork: None,
             artwork_raw,
-            local_music,
+            track_art: None,
+            track_raw,
             session: format!("{:?}:{}", sessions.active, sessions.position),
         }
     }
@@ -174,6 +128,7 @@ impl MediaReader {
             radio,
             logos: Vec::new(),
             tuned_logo: None,
+            slide: None,
         };
         Some(Radios {
             dab: view(next.0),
@@ -185,6 +140,7 @@ impl MediaReader {
         for (band, view) in [&mut r.dab, &mut r.fm].into_iter().enumerate() {
             view.logos = self.station_logos(band, &view.radio.stations);
             view.tuned_logo = self.logo(&view.radio.tuned_logo);
+            view.slide = self.slide(&view.radio.slide);
         }
     }
 
@@ -201,6 +157,18 @@ impl MediaReader {
             pixels: pixels.clone(),
         };
         pixels
+    }
+
+    fn slide(&mut self, b64: &Option<String>) -> Option<Pixels> {
+        let s = b64.as_ref()?;
+        if let Some((key, px)) = &self.slide
+            && key == s
+        {
+            return px.clone();
+        }
+        let px = decode(s);
+        self.slide = Some((s.clone(), px.clone()));
+        px
     }
 
     fn logo(&mut self, b64: &Option<String>) -> Option<Pixels> {
@@ -276,5 +244,21 @@ mod tests {
         let kept = again.dab.logos[0].clone().unwrap();
         assert_eq!(kept.as_bytes().as_ptr(), shown.as_bytes().as_ptr());
         assert!(reader.read_radio(&state(20, &logo)).is_none());
+    }
+
+    #[test]
+    fn the_track_art_stays_while_the_phone_plays() {
+        let mut reader = MediaReader::default();
+        let mut s = State::default();
+        s.now_playing.player = Some(Player::Files);
+        s.now_playing.artwork = Some(png());
+        let mut view = reader.read(&s);
+        view.decode();
+        assert!(matches!(view.track_art, Some(Some((Player::Files, _)))));
+        s.now_playing.player = Some(Player::Phone);
+        assert!(reader.read(&s).track_raw.is_none());
+        s.now_playing.player = Some(Player::Files);
+        s.now_playing.artwork = None;
+        assert_eq!(reader.read(&s).track_raw, Some(None));
     }
 }

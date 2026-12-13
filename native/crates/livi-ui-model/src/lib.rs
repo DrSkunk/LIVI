@@ -6,14 +6,17 @@ pub mod dashboard;
 pub mod games;
 pub use livi_i18n as i18n;
 pub mod icons;
+pub mod interaction;
+pub mod keyboard;
+pub mod keycode;
 pub mod keys;
 pub mod mask;
 pub mod media;
 pub mod minidsp;
 pub mod overlay;
-pub mod scancode;
 pub mod settings;
 pub mod shell;
+pub mod sources;
 pub mod touch;
 
 #[cfg(test)]

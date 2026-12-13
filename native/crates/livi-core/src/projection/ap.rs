@@ -52,6 +52,17 @@ impl Projection {
                 peer,
                 remote,
             } => {
+                let wired = peer
+                    .local
+                    .is_some_and(|local| crate::system::hwaddr::usb_phone(&local));
+                if let Some(controller) = peer.controller_id.as_deref() {
+                    self.devices.registry.note_airplay(
+                        controller,
+                        peer.name.as_deref(),
+                        peer.model.as_deref(),
+                        wired,
+                    );
+                }
                 self.ap_peers.insert(
                     id,
                     ApPeer {
@@ -60,7 +71,12 @@ impl Projection {
                         remote,
                     },
                 );
-                let index = self.upsert(Link::Ap(id), Transport::Wifi, &Ids::default());
+                let transport = if wired {
+                    Transport::Usb
+                } else {
+                    Transport::Wifi
+                };
+                let index = self.upsert(Link::Ap(id), transport, &Ids::default());
                 println!("[core] airplay is session #{index}");
                 self.auto_activate(index);
                 self.publish();
@@ -126,12 +142,36 @@ impl Projection {
             .map_or_else(|| own.clone(), |phone| phone.now_playing.clone())
     }
 
+    fn ap_ids(&self, id: u64) -> Option<Ids> {
+        let controller_id = self.ap_peers.get(&id)?.peer.controller_id.clone()?;
+        Some(Ids {
+            controller_id: Some(controller_id),
+            ..Default::default()
+        })
+    }
+
+    fn ap_known(&self, id: u64) -> bool {
+        self.ap_ids(id)
+            .is_some_and(|ids| self.devices.registry.by_ids(&ids).is_some())
+    }
+
+    pub(super) fn ap_session_of(&self, ids: &Ids) -> Option<(u32, bool)> {
+        let i = self.sessions.iter().position(|s| match s.link {
+            Link::Ap(id) => self.ap_ids(id).is_some_and(|a| a.overlaps(ids)),
+            _ => false,
+        })?;
+        Some((i as u32 + 1, self.sessions[i].active))
+    }
+
     pub(super) fn ap_views(&self) -> Vec<DeviceView> {
         self.sessions
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
                 let Link::Ap(id) = s.link else { return None };
+                if self.ap_known(id) {
+                    return None;
+                }
                 let peer = self.ap_peers.get(&id).map(|p| &p.peer);
                 Some(DeviceView {
                     id: format!("{DEVICE_PREFIX}{id}"),
@@ -141,7 +181,14 @@ impl Projection {
                     ),
                     model: peer.and_then(|p| p.model.clone()),
                     protocol: Some(Protocol::Airplay),
-                    last_transport: Some("wifi".into()),
+                    last_transport: Some(
+                        if s.transport == Transport::Usb {
+                            "usb"
+                        } else {
+                            "wifi"
+                        }
+                        .into(),
+                    ),
                     status: if s.active {
                         DeviceStatus::Active
                     } else {

@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::net::{Listener, ReadHalf as OwnedReadHalf, Stream, WriteHalf as OwnedWriteHalf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixRead, OwnedWriteHalf as UnixWrite};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auth_setup;
@@ -37,7 +36,8 @@ use crate::timing::ntp64_now;
 use crate::timing_sync::TimingSync;
 use crate::ui_sync;
 use crate::vehicle_state::{
-    self, Climate, Gauges, HistoryEntry, Lane, Notice, Radio, RadioCommand, VehicleState,
+    self, Climate, Gauges, HistoryEntry, Lane, Notice, Radio, RadioCommand, StreamLevels,
+    VehicleState,
 };
 use crate::video_playback;
 use crate::video_proxy::ProxyOffer;
@@ -194,6 +194,9 @@ pub enum StackCmd {
     Media(u8),
     Telephony(u8),
     Siri,
+    MapZoom {
+        zoom_in: bool,
+    },
     Appearance(Surface, bool),
     LimitedUi(bool),
     VideoAllowed(bool),
@@ -209,6 +212,7 @@ pub enum StackCmd {
     PhoneBtMac(String),
     Climate(Climate),
     Gauges(Gauges),
+    StreamLevels(StreamLevels),
     Radio(Box<Radio>),
     RequestUi(String),
     VideoPlay(bool),
@@ -350,7 +354,7 @@ struct Conn<M: Media> {
     video_allowed: bool,
     video_proxy: Option<Arc<ProxyOffer>>,
     video_tunnel: Option<VideoRun>,
-    event_listener: Option<TcpListener>,
+    event_listener: Option<Listener>,
     event: Option<EventConn>,
     live: bool,
     appearance: [Option<bool>; 4],
@@ -361,6 +365,9 @@ struct Conn<M: Media> {
     video_active: bool,
     audio_active: bool,
     call_active: bool,
+    phone_audio: bool,
+    car_plays: bool,
+    car_wants_audio: bool,
     speech_active: bool,
     video_player: video_playback::Playback,
     video_muted: Arc<AtomicBool>,
@@ -401,7 +408,7 @@ fn sounding_sample(first: u32, since_first_s: f64, lag_ms: u32, rate: u32) -> u3
     (i64::from(first) + (played * f64::from(rate) + 0.5).floor() as i64) as u32
 }
 
-async fn accept(listener: &Option<TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {
+async fn accept(listener: &Option<Listener>) -> io::Result<(Stream, SocketAddr)> {
     match listener {
         Some(l) => l.accept().await,
         None => std::future::pending().await,
@@ -545,7 +552,7 @@ fn header_number(req: &Request, name: &str) -> Option<u32> {
 }
 
 pub async fn run<M: Media>(
-    stream: TcpStream,
+    stream: Stream,
     ctx: Arc<StackCtx<M>>,
     mut cmds: mpsc::UnboundedReceiver<StackCmd>,
     events: mpsc::UnboundedSender<StackEvent>,
@@ -560,11 +567,13 @@ pub async fn run<M: Media>(
         let cfg = ctx.config.borrow();
         VehicleState::new(ctx.debug, &cfg.app_version, &cfg.app_build_date)
             .with_climate(cfg.vehicle_climate)
+            .with_right_hand_drive(cfg.info.right_hand_drive)
             .with_variant(&cfg.vehicle_variant)
             .with_engines(cfg.engines)
             .with_cluster_content(cfg.cluster_content.as_ref())
             .with_images(&cfg.images)
     };
+    let climate_shown = vehicle_state.climate();
     let appearance_setting = ctx.config.borrow().info.appearance_setting;
     let mut conn = Conn {
         ctx,
@@ -609,7 +618,7 @@ pub async fn run<M: Media>(
         notice_ready: false,
         notice_shown: false,
         select_closed_notice: false,
-        climate_reported: None,
+        climate_reported: climate_shown,
         volume_reported: None,
         vehicle_streams: Vec::new(),
         vehicle_in: None,
@@ -630,6 +639,9 @@ pub async fn run<M: Media>(
         video_active: false,
         audio_active: false,
         call_active: false,
+        phone_audio: false,
+        car_plays: false,
+        car_wants_audio: false,
         speech_active: false,
         video_player: video_playback::Playback::default(),
         video_muted: Arc::new(AtomicBool::new(false)),

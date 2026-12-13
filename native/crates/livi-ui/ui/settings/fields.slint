@@ -29,7 +29,6 @@ component OptionRow inherits RowFrame {
 export component SelectBody inherits VerticalLayout {
     in property <int> base;
     in property <[PickData]> picks;
-    in property <bool> read-only;
     callback pick(int);
     for p[i] in root.picks: OptionRow {
         label: p.label;
@@ -37,7 +36,6 @@ export component SelectBody inherits VerticalLayout {
         focused: Focus.main(root.base + i);
         first: i == 0;
         last: i == root.picks.length - 1;
-        enabled: !root.read-only;
         clicked => { root.pick(i); }
     }
 }
@@ -130,6 +128,7 @@ export component NumberBody inherits VerticalLayout {
             input.text = root.raw;
             input.select-all();
             input.focus();
+            input.set-selection-offsets(2147483647, 2147483647);
         } else {
             input.clear-focus();
         }
@@ -188,20 +187,24 @@ export component NumberBody inherits VerticalLayout {
 }
 
 export component TextBody inherits VerticalLayout {
+    in property <int> base;
     in property <bool> focused;
     in property <bool> editing;
     in property <string> value;
     in property <int> max-length;
     out property <string> draft: input.text;
     callback commit(string);
+    in property <bool> invalid;
+    property <bool> touched;
+    property <bool> bad: root.invalid && !root.touched;
 
     alignment: start;
     Rectangle {
         height: 56px;
         border-radius: Theme.comand ? Theme.radius : 8px;
         background: Theme.comand ? Theme.background.with-alpha(0.72) : transparent;
-        border-width: input.has-focus || root.focused ? Theme.ring(2px) : 1px;
-        border-color: input.has-focus && Theme.comand ? Theme.primary : input.has-focus || root.focused ? Theme.focus-color : Theme.rule;
+        border-width: root.bad || input.has-focus || root.focused ? Theme.ring(2px) : 1px;
+        border-color: root.bad ? #f44336 : input.has-focus && Theme.comand ? Theme.primary : input.has-focus || root.focused ? Theme.focus-color : Theme.rule;
         input := TextInput {
             x: 14px;
             width: parent.width - 28px;
@@ -210,12 +213,24 @@ export component TextBody inherits VerticalLayout {
             font-size: 18px;
             vertical-alignment: center;
             single-line: true;
-            accepted => { root.commit(self.text); }
+            edited => { root.touched = true; }
+            accepted => {
+                root.touched = false;
+                root.commit(self.text);
+            }
+        }
+        if !root.editing: TouchArea {
+            clicked => {
+                Focus.zone = FocusZone.main;
+                Focus.main-index = root.base;
+                Focus.editing = true;
+            }
         }
     }
     changed editing => {
         if (root.editing) {
             input.focus();
+            input.set-selection-offsets(2147483647, 2147483647);
         } else {
             input.clear-focus();
         }
@@ -329,6 +344,7 @@ export component ColorBody inherits VerticalLayout {
     changed hex-editing => {
         if (root.hex-editing) {
             hex-input.focus();
+            hex-input.set-selection-offsets(2147483647, 2147483647);
         } else {
             hex-input.clear-focus();
         }
@@ -365,6 +381,13 @@ export component ColorBody inherits VerticalLayout {
                 accepted => {
                     root.hex-touched = false;
                     root.hex-commit(self.text);
+                }
+            }
+            if !root.hex-editing: TouchArea {
+                clicked => {
+                    Focus.zone = FocusZone.main;
+                    Focus.main-index = root.base;
+                    Focus.editing = true;
                 }
             }
         }

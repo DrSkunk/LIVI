@@ -49,7 +49,7 @@ is_system_excluded() {
     */libdrm.so.*|*/libgbm.so.*|*/libGL.so.*|*/libEGL.so.*|*/libGLESv2.so.*|\
     */libGLdispatch.so.*|*/libOpenGL.so.*|*/libglapi.so.*|*/libgallium*.so.*|\
     */libv4l2.so.*|*/libv4lconvert.so.*|\
-    */libvulkan.so.*|*/libudev.so.*|*/libgudev-1.0.so.*|\
+    */libudev.so.*|*/libgudev-1.0.so.*|\
     */libssh.so.*|*/libssh2.so.*)
       return 0
       ;;
@@ -339,7 +339,15 @@ plugins=(
   libgstadaptivedemux2.so
   libgstsoup.so
   libgstisomp4.so
+  libgstmatroska.so
+  libgstavi.so
   libgstmpegtsdemux.so
+  libgstid3demux.so
+  libgstapetag.so
+  libgstwavparse.so
+  libgstaiff.so
+  libgstogg.so
+  libgstvorbis.so
 )
 
 for plugin in "${plugins[@]}"; do

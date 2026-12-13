@@ -34,8 +34,6 @@ pub enum Command {
         role: String,
         on: bool,
     },
-    Claim(String),
-    Unclaim(String),
     Place {
         tag: String,
         screen: String,
@@ -56,6 +54,10 @@ pub enum Command {
     Rotation {
         role: String,
         degrees: u16,
+    },
+    Blur {
+        role: String,
+        band: Option<[f64; 4]>,
     },
     Backdrop([u8; 3]),
     Gamma([f64; 5]),
@@ -89,8 +91,6 @@ impl fmt::Display for Command {
                 }
             }
             Self::Fullscreen { role, on } => write!(f, "fullscreen {role} {}", u8::from(*on)),
-            Self::Claim(tag) => write!(f, "claim {tag}"),
-            Self::Unclaim(tag) => write!(f, "unclaim {tag}"),
             Self::Place {
                 tag,
                 screen,
@@ -112,6 +112,13 @@ impl fmt::Display for Command {
                 write!(f, "mode {role} {mode}")
             }
             Self::Rotation { role, degrees } => write!(f, "rotation {role} {degrees}"),
+            Self::Blur { role, band } => {
+                write!(f, "blur {role}")?;
+                match band {
+                    Some(band) => joined(f, band),
+                    None => f.write_str(" -"),
+                }
+            }
             Self::Backdrop(rgb) => {
                 f.write_str("backdrop")?;
                 joined(f, rgb)
@@ -174,8 +181,6 @@ impl Command {
                 role: word(&mut words)?,
                 on: flag(words.next()?)?,
             },
-            "claim" => Self::Claim(word(&mut words)?),
-            "unclaim" => Self::Unclaim(word(&mut words)?),
             "videocfg" => {
                 let tag = word(&mut words)?;
                 let screen = word(&mut words)?;
@@ -217,6 +222,16 @@ impl Command {
                 role: word(&mut words)?,
                 degrees: words.next()?.parse().ok()?,
             },
+            "blur" => {
+                let role = word(&mut words)?;
+                let rest: Vec<&str> = words.by_ref().collect();
+                let band = if rest == ["-"] {
+                    None
+                } else {
+                    Some(numbers(rest.into_iter())?)
+                };
+                Self::Blur { role, band }
+            }
             "backdrop" => Self::Backdrop(numbers(words.by_ref())?),
             "gamma" => Self::Gamma(numbers(words.by_ref())?),
             "touchcals" => Self::TouchCals(words.next()?.parse().ok()?),
@@ -271,8 +286,6 @@ mod tests {
             role: "main".into(),
             on: true,
         });
-        round_trip(Command::Claim("cluster-cluster".into()));
-        round_trip(Command::Unclaim("main".into()));
         round_trip(Command::Place {
             tag: "main".into(),
             screen: "main".into(),
@@ -308,6 +321,14 @@ mod tests {
         round_trip(Command::Rotation {
             role: "main".into(),
             degrees: 90,
+        });
+        round_trip(Command::Blur {
+            role: "cluster".into(),
+            band: Some([0.0, 0.6, 1.0, 0.4]),
+        });
+        round_trip(Command::Blur {
+            role: "main".into(),
+            band: None,
         });
         round_trip(Command::Backdrop([212, 212, 212]));
         round_trip(Command::Gamma([1.0, 1.2, 1.0, 0.9, 1.0]));
@@ -376,11 +397,12 @@ mod tests {
     fn a_broken_line_is_refused_whole() {
         for line in [
             "",
-            "claim",
             "screen cluster 2",
             "screen cluster 1 800",
             "videocfg main main 1 2 3",
             "videocfg main main 1 2 3 4 5 x",
+            "blur main",
+            "blur main 0 0.5 1",
             "backdrop 300 0 0",
             "backdrop 1 2 3 4",
             "videoshow main",

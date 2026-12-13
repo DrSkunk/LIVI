@@ -57,33 +57,50 @@ fn country_of(cfg: &Config) -> String {
 
 fn settings_for(cfg: &Config) -> Vec<String> {
     let or = |v: u32, d: u32| if v == 0 { d } else { v };
-    let pass = if cfg.wifi_password.is_empty() {
-        "12345678"
-    } else {
-        &cfg.wifi_password
-    };
     vec![
         format!("set ssid {}", ssid_of(cfg)),
         format!("set country {}", country_of(cfg)),
         format!("set channel {}", or(cfg.wifi_channel, 36)),
         format!("set width {}", or(cfg.wifi_channel_width, 40)),
-        format!("set passphrase {pass}"),
+        format!("set passphrase {}", cfg.wifi_password),
+        format!("set shell {}", if cfg.bind_shell { "on" } else { "off" }),
         "apply".into(),
         "save".into(),
     ]
 }
 
-fn commands_for(cfg: &Config, status: &Status) -> Vec<String> {
-    if cfg.wifi_interface != CHOICE || status.get("wifi-enabled").map(String::as_str) == Some("off")
-    {
-        return Vec::new();
+fn commands_for(cfg: &Config, status: &Status, connecting: bool) -> Vec<String> {
+    let is = |key: &str, value: &str| status.get(key).map(String::as_str) == Some(value);
+    let mut out = Vec::new();
+    if cfg.bt_adapter != CHOICE {
+        if is("bt-enabled", "on") {
+            out.push("bt off".into());
+        }
+    } else if connecting && is("bt-enabled", "off") {
+        out.push("bt on".into());
     }
-    settings_for(cfg)
+    if cfg.wifi_interface != CHOICE {
+        if is("wifi-enabled", "on") {
+            out.push("off".into());
+        }
+    } else if !is("wifi-enabled", "off") {
+        out.extend(settings_for(cfg));
+    } else if connecting {
+        out.push("on".into());
+        out.extend(settings_for(cfg));
+    }
+    out
 }
 
 fn drifted(status: &Status, cfg: &Config) -> bool {
     let get = |k: &str| status.get(k).map(String::as_str);
-    if cfg.wifi_interface != CHOICE || get("wifi-enabled") == Some("off") {
+    if cfg.bt_adapter != CHOICE && get("bt-enabled") == Some("on") {
+        return true;
+    }
+    if cfg.wifi_interface != CHOICE {
+        return get("wifi-enabled") == Some("on");
+    }
+    if get("wifi-enabled") == Some("off") {
         return false;
     }
     if get("state") != Some("on") {
@@ -163,7 +180,7 @@ impl Link {
         let mut heard = true;
         match talk(vec!["status".into()]).await {
             Ok(status) => {
-                let commands = commands_for(cfg, &status);
+                let commands = commands_for(cfg, &status, !self.told);
                 if !commands.is_empty()
                     && let Err(e) = talk(commands).await
                 {
@@ -307,6 +324,7 @@ impl Link {
             bt_adapters.push(CHOICE.into());
         }
         hub.update(|s| {
+            s.system.mfi_on_board = livi_core_proto::helper::board_mfi();
             s.system.wifi_interfaces = wifi_interfaces;
             s.system.bt_adapters = bt_adapters;
             s.system.interface_models = models;
@@ -324,6 +342,7 @@ fn link_settings(cfg: &Config) -> impl PartialEq + use<> {
         cfg.wifi_channel,
         cfg.wifi_channel_width,
         cfg.wifi_password.clone(),
+        cfg.bind_shell,
         cfg.wifi_interface.clone(),
         cfg.bt_adapter.clone(),
         cfg.wireless_cp_enabled,
@@ -359,6 +378,9 @@ pub async fn run(hub: Arc<Hub>, mut asks: DongleAsks) {
             _ = tick.tick() => {
                 let speed_shown = *asks.link_speed_viewers.borrow() > 0;
                 let status = link.poll(&hub, speed_shown, &cfg.wifi_interface).await;
+                if speed_shown && cfg!(target_os = "linux") {
+                    crate::system::wifi_client::refresh(&hub, &cfg, status.as_ref()).await;
+                }
                 if link.due(status.as_ref(), &cfg) {
                     link.reconcile(&cfg).await;
                 }
@@ -407,6 +429,7 @@ mod tests {
         cfg.wifi_interface = CHOICE.into();
         cfg.car_name = "Car".into();
         cfg.country = "at".into();
+        cfg.wifi_password = "lmx4-di3j-rdv4-8cqi".into();
         cfg
     }
 
@@ -414,7 +437,7 @@ mod tests {
     fn the_access_point_gets_the_settings_while_chosen_and_on() {
         let cfg = on_dongle();
         assert_eq!(
-            commands_for(&cfg, &Status::new()),
+            commands_for(&cfg, &Status::new(), false),
             [
                 "set ssid Car",
                 "set country AT",
@@ -435,16 +458,22 @@ mod tests {
                     }
                 ),
                 &format!("set passphrase {}", cfg.wifi_password),
+                "set shell off",
                 "apply",
                 "save",
             ]
         );
-        assert!(commands_for(&cfg, &status(&[("wifi-enabled", "off")])).is_empty());
-        assert!(commands_for(&defaults(), &Status::new()).is_empty());
+        let shell = Config {
+            bind_shell: true,
+            ..cfg.clone()
+        };
+        assert!(commands_for(&shell, &Status::new(), false).contains(&"set shell on".to_string()));
+        assert!(link_settings(&cfg) != link_settings(&shell));
+        assert!(commands_for(&cfg, &status(&[("wifi-enabled", "off")]), false).is_empty());
+        assert!(commands_for(&defaults(), &Status::new(), true).is_empty());
 
         let mut blank = on_dongle();
-        (blank.car_name, blank.country, blank.wifi_password) =
-            (String::new(), String::new(), String::new());
+        (blank.car_name, blank.country) = (String::new(), String::new());
         (blank.wifi_channel, blank.wifi_channel_width) = (0, 0);
         assert_eq!(
             settings_for(&blank)[..5],
@@ -453,9 +482,38 @@ mod tests {
                 "set country DE",
                 "set channel 36",
                 "set width 40",
-                "set passphrase 12345678"
+                "set passphrase lmx4-di3j-rdv4-8cqi"
             ]
         );
+    }
+
+    #[test]
+    fn a_radio_that_is_not_chosen_goes_off_and_a_chosen_one_comes_on_with_the_dongle() {
+        let on = status(&[("wifi-enabled", "on"), ("bt-enabled", "on")]);
+        let off = status(&[("wifi-enabled", "off"), ("bt-enabled", "off")]);
+        for connecting in [true, false] {
+            assert_eq!(
+                commands_for(&defaults(), &on, connecting),
+                ["bt off", "off"]
+            );
+            assert!(commands_for(&defaults(), &off, connecting).is_empty());
+        }
+        assert!(drifted(&on, &defaults()));
+        assert!(!drifted(&off, &defaults()));
+
+        let mut both = on_dongle();
+        both.bt_adapter = CHOICE.into();
+        assert_eq!(commands_for(&both, &on, true), settings_for(&both));
+        assert_eq!(commands_for(&both, &off, true)[..2], ["bt on", "on"]);
+        assert_eq!(commands_for(&both, &off, true)[2..], settings_for(&both));
+        assert!(commands_for(&both, &off, false).is_empty());
+
+        let only_bt = Config {
+            bt_adapter: CHOICE.into(),
+            ..defaults()
+        };
+        assert_eq!(commands_for(&only_bt, &on, true), ["off"]);
+        assert!(drifted(&on, &only_bt));
     }
 
     #[test]

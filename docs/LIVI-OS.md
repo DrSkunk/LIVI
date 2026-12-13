@@ -317,10 +317,10 @@ instead of `candump`. The image provides it (root, mode `0755`, no arguments) an
   `(<seconds>.<micros>) can0 <ID>#<DATA>`, one frame per line on stdout) until SIGTERM;
 - never transmits on the bus. Diagnostics go to stderr, LIVI logs them.
 
-The receiver publishes `rpm`, `speedKph`, `batteryV`, `coolantC`,
-`oilPressureKpa` (gauge kPa), `lambda` (wideband sensor 1), `knock1Db` and
-`knock2Db`. Signals expire independently to `null` after 1.5 seconds and clear
-when disabled. AFR is not inferred without a fuel-specific stoichiometric ratio.
+The receiver publishes RPM, vehicle speed, battery voltage, coolant temperature,
+oil pressure (gauge kPa), lambda (wideband sensor 1), and two knock levels as
+[VSS signals](../API.md). Signals expire independently after 1.5 seconds and
+clear when disabled. AFR is not inferred without a fuel-specific stoichiometric ratio.
 Themes decide which received fields to display. Install the updated OS capture
 filter as well as the updated AppImage to receive the additional IDs; the
 no-argument capture ABI remains unchanged and older apps ignore the extra IDs.
@@ -357,6 +357,8 @@ normalized fields plus `timingAdvanceDeg`, `engineRunTimeS` and `ethanolPct`.
 Per-signal freshness/units, supported PIDs, interface/bitrate, ECU ID,
 response age and counters arrive in the `obd2` health object and appear in
 **OBD-II status and live values**. Missing values are null, not zero.
+The dashboard and API use VSS; timing advance, control-module voltage, run time,
+and ethanol content remain in the OBD-II diagnostic readings.
 All selected responses are ISO-TP Single Frames; multi-frame services/VIN,
 arbitrary services, ECU writes and actuator control are not exposed.
 

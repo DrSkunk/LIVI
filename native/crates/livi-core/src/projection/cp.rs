@@ -5,6 +5,21 @@
 use super::*;
 
 impl Projection {
+    fn car_source(&self, ask: crate::projection::cp_radio::Ask) {
+        use crate::projection::cp_radio::Ask;
+        fn send<T>(to: &Option<tokio::sync::mpsc::UnboundedSender<T>>, a: T) {
+            if let Some(to) = to {
+                let _ = to.send(a);
+            }
+        }
+        match ask {
+            Ask::Radio(a) => send(&self.radio, a),
+            Ask::Line(a) => send(&self.line, a),
+            Ask::Cd(a) => send(&self.cd, a),
+            Ask::Files(a) => send(&self.files, a),
+        }
+    }
+
     pub(super) fn on_event(&mut self, ev: CpEvent) {
         match ev {
             CpEvent::Connected {
@@ -17,6 +32,7 @@ impl Projection {
                     ..Default::default()
                 };
                 let index = self.upsert(Link::Cp(id), transport(wired), &ids);
+                self.note_controller(id);
                 self.auto_activate(index);
                 if let Some(layout) = self.phone_layout() {
                     self.cp.stack(id, StackCmd::ClusterLayout(layout));
@@ -25,8 +41,9 @@ impl Projection {
             CpEvent::Presence {
                 id,
                 wired,
+                waiting,
                 presence,
-            } => self.presence(id, wired, presence),
+            } => self.presence(id, wired, waiting, presence),
             CpEvent::Disconnected { id } => self.close_by_link(Link::Cp(id)),
             CpEvent::AudioActive {
                 id,
@@ -64,6 +81,9 @@ impl Projection {
                     ..Default::default()
                 };
                 self.devices.registry.note_wifi(&ids, connected);
+                if connected {
+                    self.joined(&ids);
+                }
                 self.publish();
             }
             CpEvent::HelperPresence(HelperPresence::Device { ids, name }) => {
@@ -84,6 +104,11 @@ impl Projection {
             CpEvent::HelperConnected => {
                 let targets = self.targets();
                 self.devices.page(targets, true);
+                let chip = livi_core_proto::helper::read_mfi_chip(&self.mfi_chip);
+                self.hub.update(|s| {
+                    s.mfi.probed = chip.is_some();
+                    s.mfi.chip = chip.flatten();
+                });
             }
             CpEvent::HostUiRequested { id } => {
                 println!("[core] CarPlay asks for the car's own UI");
@@ -119,25 +144,23 @@ impl Projection {
             }
             CpEvent::Metadata { id, event } => self.metadata(Link::Cp(id), event),
             CpEvent::Spawned { .. } => {
-                self.cp_telemetry.hydrate(&self.telemetry_seen, &self.cp);
+                self.cp_signals.hydrate(&self.signals_seen, &self.cp);
                 self.stream_volumes_to_phone();
             }
-            CpEvent::Climate { mut climate, .. } => {
-                climate.insert(SOURCE.into(), FROM_CARPLAY.into());
-                let _ = self.telemetry.send(serde_json::json!({ CLIMATE: climate }));
+            CpEvent::Climate { climate, .. } => {
+                self.cp_signals.phone_shows(&climate);
+                let _ = self.publish.send(serde_json::Value::Object(climate));
             }
             CpEvent::NotificationClosed { .. } => {
                 let _ = self
-                    .telemetry
-                    .send(serde_json::json!({ NOTIFICATION: { "open": false } }));
+                    .publish
+                    .send(serde_json::json!({
+                        livi_core_proto::vss::paths::Cabin::Infotainment::HMI::Notification::IsOpen: false
+                    }));
             }
             CpEvent::Volume { name, level, .. } => {
-                let to = if name == "volume" {
-                    &self.telemetry
-                } else {
-                    &self.settings
-                };
-                let _ = to.send(serde_json::json!({ name: level }));
+                let name = if name == "volume" { "huVolume" } else { name };
+                let _ = self.settings.send(serde_json::json!({ name: level }));
             }
             CpEvent::Cluster { id, choice } => {
                 if self.is_active(Link::Cp(id)) && self.follow_phone(choice) {
@@ -146,20 +169,37 @@ impl Projection {
                 }
             }
             CpEvent::Radio { command, .. } => {
-                if let (Some(radio), Some(ask)) =
-                    (&self.radio, crate::projection::cp_radio::ask(command))
-                {
-                    let _ = radio.send(ask);
+                if let Some(ask) = crate::projection::cp_radio::ask(command) {
+                    self.car_source(ask);
                 }
             }
             CpEvent::VideoCodec { .. } => {}
             CpEvent::PhoneUtcOffset { minutes } => {
-                tokio::spawn(crate::gnss::timezone::apply_phone_offset(minutes));
+                if crate::gnss::timezone::settable() {
+                    tokio::spawn(crate::gnss::timezone::apply_phone_offset(minutes));
+                } else {
+                    self.hub
+                        .update(|s| s.system.utc_offset_minutes = Some(minutes));
+                }
             }
         }
     }
 
-    pub(super) fn presence(&mut self, id: SessionId, wired: bool, presence: Presence) {
+    fn note_controller(&mut self, id: SessionId) {
+        if let Some(device) = self.by_link(Link::Cp(id)).map(|s| s.device.clone())
+            && self.devices.registry.note_controller(&device)
+        {
+            self.publish();
+        }
+    }
+
+    pub(super) fn presence(
+        &mut self,
+        id: SessionId,
+        wired: bool,
+        waiting: bool,
+        presence: Presence,
+    ) {
         match presence {
             Presence::Device {
                 bt_mac,
@@ -190,6 +230,10 @@ impl Projection {
                     wired,
                 };
                 self.devices.registry.note_device(&seen);
+                if waiting {
+                    self.wait_for(Link::Cp(id), transport(wired), &ids);
+                    return;
+                }
                 if let Some(i) = self.by_identity(&ids)
                     && self.sessions[i].link != Link::Cp(id)
                 {
@@ -199,6 +243,8 @@ impl Projection {
                     self.changed();
                 }
                 let index = self.upsert(Link::Cp(id), transport(wired), &ids);
+                self.arrived(Link::Cp(id), &ids);
+                self.note_controller(id);
                 self.auto_activate(index);
             }
             Presence::Active { .. } => {
@@ -215,6 +261,7 @@ impl Projection {
                 let Some(ids) = self
                     .sessions
                     .iter()
+                    .chain(&self.waiting)
                     .find(|s| s.link == Link::Cp(id))
                     .map(|s| s.device.clone())
                 else {
@@ -232,8 +279,22 @@ impl Projection {
         }
     }
 
+    fn joined(&self, ids: &Ids) {
+        if let Some(phone) = self.devices.registry.by_ids(ids)
+            && let Some(mac) = phone.bt_mac()
+            && self.session_of(&phone.ids()).is_none()
+        {
+            self.devices.start_wireless(mac.to_string());
+        }
+    }
+
     pub(super) fn metadata(&mut self, link: Link, event: HelperKind) {
-        let Some(entry) = self.by_link(link) else {
+        let Some(entry) = self
+            .sessions
+            .iter_mut()
+            .chain(&mut self.waiting)
+            .find(|s| s.link == link)
+        else {
             return;
         };
         match event {

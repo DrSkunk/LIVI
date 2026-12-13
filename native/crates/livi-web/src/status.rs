@@ -3,14 +3,15 @@
 // Additional terms: see NOTICE
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use livi_link_ap::radio::{self, Radio};
 
-use crate::http::{S_200, S_400, S_500, T_JSON, err_json, js, json_num};
+use crate::http::js;
 use crate::{BUILD, VERSION, caps};
+
+const WAITING: &str = "off, waiting for LIVI";
 
 pub(crate) fn caps_json() -> String {
     format!(
@@ -24,15 +25,15 @@ pub(crate) fn bt_json() -> String {
     let bt = caps().bt.as_str();
     let mut mac = read_trim(&format!("/sys/class/bluetooth/{bt}/address"));
     if mac.is_empty() {
-        mac = read_trim("/tmp/livi/bt-mac");
+        mac = read_trim(livi_base::run::BT_MAC);
     }
     let mut name = read_trim(&format!("/sys/class/bluetooth/{bt}/name"));
     if name.is_empty() {
         name = livi_link_ap::server::ap_name_from(
-            std::path::Path::new(HOSTAPD_BASE),
+            std::path::Path::new(livi_base::run::HOSTAPD_BASE),
             &[
-                std::path::Path::new(HOSTAPD_LIVE[0]),
-                std::path::Path::new(HOSTAPD_LIVE[1]),
+                std::path::Path::new(livi_base::run::HOSTAPD_LIVE[0]),
+                std::path::Path::new(livi_base::run::HOSTAPD_LIVE[1]),
             ],
         )
         .unwrap_or_default();
@@ -45,6 +46,11 @@ pub(crate) fn bt_json() -> String {
         "not present"
     } else if mac.is_empty() {
         "up, MAC unknown"
+    } else if !std::path::Path::new(livi_base::run::LED_DIR)
+        .join(livi_base::run::LED_BT_HOST)
+        .exists()
+    {
+        WAITING
     } else {
         "up"
     };
@@ -55,10 +61,6 @@ pub(crate) fn bt_json() -> String {
         js(state)
     )
 }
-
-pub(crate) const HOSTAPD_BASE: &str = "/tmp/livi/hostapd.conf.saved";
-
-pub(crate) const HOSTAPD_LIVE: [&str; 2] = ["/tmp/livi/hostapd.conf", "/tmp/livi/hostapd.alt"];
 
 pub(crate) fn wifi_json() -> String {
     let iface = caps().wifi_iface.as_str();
@@ -74,10 +76,10 @@ pub(crate) fn wifi_json() -> String {
     }
     if ssid.is_empty() {
         let cfg = livi_link_ap::server::ap_config_from(
-            std::path::Path::new(HOSTAPD_BASE),
+            std::path::Path::new(livi_base::run::HOSTAPD_BASE),
             &[
-                std::path::Path::new(HOSTAPD_LIVE[0]),
-                std::path::Path::new(HOSTAPD_LIVE[1]),
+                std::path::Path::new(livi_base::run::HOSTAPD_LIVE[0]),
+                std::path::Path::new(livi_base::run::HOSTAPD_LIVE[1]),
             ],
         );
         if let Some(cfg) = cfg {
@@ -95,6 +97,14 @@ pub(crate) fn wifi_json() -> String {
         }
     }
     let mac = read_trim(&format!("/sys/class/net/{iface}/address"));
+    let enabled = radio::enabled(Radio::Wifi);
+    let state = if !enabled {
+        "switched off"
+    } else if livi_wifi::hostapd::on_air(iface) {
+        "up"
+    } else {
+        WAITING
+    };
     let stations = livi_wifi::stations(iface);
     let clients = stations.count;
     let (downrate, uprate) = stations.rates.unwrap_or((0, 0));
@@ -105,8 +115,9 @@ pub(crate) fn wifi_json() -> String {
         .parse::<u64>()
         .unwrap_or(0);
     format!(
-        r#"{{"enabled":{},"ssid":"{}","mac":"{}","band":"{}","channel":"{}","width":{},"clients":{},"downrate":{},"uprate":{},"downbytes":{},"upbytes":{}}}"#,
-        radio::enabled(Radio::Wifi),
+        r#"{{"enabled":{},"state":"{}","ssid":"{}","mac":"{}","band":"{}","channel":"{}","width":{},"clients":{},"downrate":{},"uprate":{},"downbytes":{},"upbytes":{}}}"#,
+        enabled,
+        js(state),
         js(&ssid),
         js(&mac),
         js(&band),
@@ -123,7 +134,12 @@ pub(crate) fn wifi_json() -> String {
 pub(crate) fn status_json() -> String {
     let kernel = read_trim("/proc/sys/kernel/osrelease");
     let uptime = fmt_uptime(&read_trim("/proc/uptime"));
-    let load = read_trim("/proc/loadavg");
+    let load = read_trim("/proc/loadavg")
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let cpu = cpu_percent();
     let mem = fmt_meminfo();
     let mac = read_trim(&format!("/sys/class/net/{}/address", caps().host_iface));
     let mut cp = read_trim(&caps().mfi);
@@ -131,13 +147,14 @@ pub(crate) fn status_json() -> String {
         cp = "not found".into();
     }
     format!(
-        r#"{{"model":"{}","target":"{}","version":"{}","build":"{}","kernel":"{}","uptime":"{}","load":"{}","mem":"{}","mac":"{}","cp":"{}"}}"#,
+        r#"{{"model":"{}","target":"{}","version":"{}","build":"{}","kernel":"{}","uptime":"{}","cpu":"{}","load":"{}","mem":"{}","mac":"{}","cp":"{}"}}"#,
         js(&caps().model),
         js(&caps().target),
         js(VERSION),
         js(BUILD),
         js(&kernel),
         js(&uptime),
+        js(&cpu),
         js(&load),
         js(&mem),
         js(&mac),
@@ -145,50 +162,58 @@ pub(crate) fn status_json() -> String {
     )
 }
 
-pub(crate) fn switch_radio(
-    body: Option<&[u8]>,
-    radio: Radio,
-) -> (&'static str, &'static str, Vec<u8>) {
-    let Some(s) = body.and_then(|b| std::str::from_utf8(b).ok()) else {
-        return (S_400, T_JSON, err_json("empty body"));
-    };
-    let on = match json_num(s.trim(), "enabled").as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => return (S_400, T_JSON, err_json("enabled must be 0 or 1")),
-    };
-    let command = match (radio, on) {
-        (Radio::Wifi, true) => "on",
-        (Radio::Wifi, false) => "off",
-        (Radio::Bt, true) => "bt on",
-        (Radio::Bt, false) => "bt off",
-    };
-    if let Err(e) = wifid(command) {
-        return (S_500, T_JSON, err_json(&e));
-    }
-    let json = match radio {
-        Radio::Wifi => wifi_json(),
-        Radio::Bt => bt_json(),
-    };
-    (S_200, T_JSON, json.into_bytes())
+struct CpuSample {
+    at: Instant,
+    times: (u64, u64),
+    shown: String,
 }
 
-pub(crate) fn wifid(command: &str) -> Result<(), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], livi_net::port::CONTROL));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|e| format!("wifid: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    stream
-        .write_all(format!("{command}\n").as_bytes())
-        .map_err(|e| format!("wifid: {e}"))?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|e| format!("wifid: {e}"))?;
-    match line.trim() {
-        "ok" => Ok(()),
-        other => Err(other.strip_prefix("error ").unwrap_or(other).to_string()),
+fn cpu_percent() -> String {
+    const MIN_SPAN: Duration = Duration::from_secs(1);
+    static LAST: Mutex<Option<CpuSample>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = last.as_ref()
+        && s.at.elapsed() < MIN_SPAN
+    {
+        return s.shown.clone();
     }
+    let Some(now) = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| cpu_times(&s))
+    else {
+        return String::new();
+    };
+    let shown = last
+        .as_ref()
+        .and_then(|s| busy_percent(s.times, now))
+        .map_or(String::new(), |p| format!("{p} %"));
+    *last = Some(CpuSample {
+        at: Instant::now(),
+        times: now,
+        shown: shown.clone(),
+    });
+    shown
+}
+
+/// Busy and total jiffies of all CPUs from /proc/stat, idle and iowait are the idle part.
+fn cpu_times(stat: &str) -> Option<(u64, u64)> {
+    let fields: Vec<u64> = stat
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .take(8)
+        .map_while(|f| f.parse().ok())
+        .collect();
+    let total: u64 = fields.iter().sum();
+    let idle = fields.get(3)? + fields.get(4).copied().unwrap_or(0);
+    Some((total - idle, total))
+}
+
+fn busy_percent((busy0, total0): (u64, u64), (busy1, total1): (u64, u64)) -> Option<u64> {
+    let total = total1.checked_sub(total0).filter(|&t| t > 0)?;
+    let busy = busy1.saturating_sub(busy0).min(total);
+    Some((busy * 100 + total / 2) / total)
 }
 
 pub(crate) fn read_trim(path: &str) -> String {
@@ -215,6 +240,19 @@ pub(crate) fn fmt_uptime(s: &str) -> String {
 }
 
 pub(crate) fn fmt_meminfo() -> String {
+    let (total_kb, avail_kb) = meminfo_kb();
+    mem_text(total_kb, avail_kb)
+}
+
+/// A session does not give all its memory back, the room has to exceed the bundle.
+const FLASH_HEADROOM: u64 = 6 << 20;
+
+pub(crate) fn flash_room_json() -> String {
+    let room = meminfo_kb().1 * 1024 >= crate::http::max_body() + FLASH_HEADROOM;
+    format!(r#"{{"room":{room}}}"#)
+}
+
+fn meminfo_kb() -> (u64, u64) {
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
     if let Ok(s) = fs::read_to_string("/proc/meminfo") {
@@ -234,7 +272,7 @@ pub(crate) fn fmt_meminfo() -> String {
             }
         }
     }
-    mem_text(total_kb, avail_kb)
+    (total_kb, avail_kb)
 }
 
 pub(crate) fn mem_text(total_kb: u64, avail_kb: u64) -> String {
@@ -248,8 +286,19 @@ pub(crate) fn mem_text(total_kb: u64, avail_kb: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::mem_text;
+    use super::{busy_percent, cpu_times, mem_text};
     use crate::flash::raw_mtd;
+
+    #[test]
+    fn the_cpu_share_comes_from_two_samples_of_proc_stat() {
+        let a =
+            cpu_times("cpu  969 0 4050 63337 24 0 54 0 0 0\ncpu0 969 0 4050 63337 24 0 54 0 0 0\n");
+        let b = cpu_times("cpu  998 0 4147 65214 24 0 55 0 0 0\n");
+        assert_eq!(a, Some((5073, 68434)));
+        assert_eq!(busy_percent(a.unwrap(), b.unwrap()), Some(6));
+        assert_eq!(busy_percent(a.unwrap(), a.unwrap()), None, "no time passed");
+        assert_eq!(cpu_times("intr 1 2 3"), None);
+    }
 
     #[test]
     fn a_block_node_is_read_back_through_its_character_device() {

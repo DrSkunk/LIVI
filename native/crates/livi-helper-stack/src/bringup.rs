@@ -48,6 +48,8 @@ pub struct CpConfig {
     pub theme: Option<Theme>,
 }
 
+const START_FRESH: Duration = Duration::from_secs(10);
+
 pub type AskOnAir = fn() -> Option<OnAir>;
 
 #[derive(Clone)]
@@ -129,7 +131,7 @@ fn subscriptions() -> Vec<Vec<u8>> {
                 status: true,
                 elapsed_ms: true,
                 app_name: true,
-                app_bundle_id: false,
+                app_bundle_id: true,
             }),
         }
         .encode(),
@@ -355,7 +357,10 @@ fn carplay_start_session(
             supports_mutual_authentication: mutual,
         });
     }
-    let fe80 = net::wlan_link_local(&cp.wifi_iface)?;
+    let fe80 = match &cp.av_address {
+        Some(address) => address.clone(),
+        None => net::wlan_link_local(&cp.wifi_iface)?,
+    };
     let (ssid, channel, security) = told(cp, live.as_ref());
     Some(CarPlayStartSession {
         wired_attributes: None,
@@ -394,6 +399,13 @@ async fn on_air(cp: &CpConfig) -> Option<OnAir> {
     match cp.ap_on_air {
         Some(ask) => tokio::task::spawn_blocking(ask).await.ok().flatten(),
         None => livi_wifi::on_air(&cp.wifi_iface),
+    }
+}
+
+async fn announced_ap(cp: &CpConfig) -> Option<OnAir> {
+    match cp.transport {
+        Transport::Wired => None,
+        Transport::Wireless => wait_for_ap(cp).await,
     }
 }
 
@@ -488,7 +500,7 @@ pub async fn run_accessory<C: ControlChannel, A: AsyncAuth>(
 
     let mut location_types = LocationTypes::default();
     let mut status_wanted = false;
-    let mut offered = false;
+    let mut started: Option<Instant> = None;
     let mut phone_bt_mac: Option<String> = None;
     let again = cp.start_again.clone();
     loop {
@@ -498,13 +510,18 @@ pub async fn run_accessory<C: ControlChannel, A: AsyncAuth>(
                 None => break,
             },
             _ = asked(again.as_deref()) => {
-                if !offered {
+                let Some(last) = started else {
+                    continue;
+                };
+                if cp.transport == Transport::Wireless && last.elapsed() < START_FRESH {
                     continue;
                 }
                 println!("[cp] the phone hears the start once more");
-                if !send_start(&mut ch, &cp, None, mutual, &events, None).await {
+                let live = announced_ap(&cp).await;
+                if !send_start(&mut ch, &cp, live, mutual, &events, None).await {
                     break;
                 }
+                started = Some(Instant::now());
                 continue;
             }
             changed = vehicle.location.changed() => {
@@ -596,15 +613,11 @@ pub async fn run_accessory<C: ControlChannel, A: AsyncAuth>(
                 if cp.transport == Transport::Wired && cp.av_iface.is_none() {
                     cp.av_iface = late_av_iface(&cp).await;
                 }
-                let live = if cp.transport == Transport::Wired {
-                    None
-                } else {
-                    wait_for_ap(&cp).await
-                };
+                let live = announced_ap(&cp).await;
                 if !send_start(&mut ch, &cp, live, mutual, &events, Some(&frame)).await {
                     break;
                 }
-                offered = true;
+                started = Some(Instant::now());
             }
             _ => {}
         }
@@ -814,7 +827,7 @@ mod tests {
         CpConfig {
             wifi_iface: "usb0".into(),
             ssid: "LIVI".into(),
-            passphrase: "12345678".into(),
+            passphrase: "lmx4-di3j-rdv4-8cqi".into(),
             channel: Channel::of_number(36),
             airplay_port: 7000,
             source_version: "950.7.1".into(),

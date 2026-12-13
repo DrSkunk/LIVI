@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
+use livi_audio::file::FileDecoder;
 use livi_audio::player::uplink::{SocketTap, Uplink, UplinkConfig as UplinkPipeline};
 use livi_audio::player::{Config as AudioPipeline, Player as AudioPipelinePlayer};
 use livi_audio::stream::AudioSink;
@@ -11,10 +12,10 @@ use livi_screen_stream::ScreenSink;
 use crate::{AudioConfig, MediaSink, Outside, Speaker, TapConfig, UplinkConfig, VideoCodec};
 
 #[cfg_attr(in_process, path = "gst/in_process.rs")]
-#[cfg_attr(target_os = "macos", path = "gst/mac.rs")]
-#[cfg_attr(not(any(target_os = "macos", in_process)), path = "gst/linux.rs")]
+#[cfg_attr(ui_video, path = "gst/ui.rs")]
+#[cfg_attr(not(any(ui_video, in_process)), path = "gst/linux.rs")]
 mod platform;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(ui_video))]
 mod players;
 
 pub struct Tap(#[allow(dead_code)] SocketTap);
@@ -38,6 +39,10 @@ impl Speaker for AudioPipelinePlayer {
         AudioPipelinePlayer::set_volume(self, level, ms)
     }
 
+    fn set_eq(&self, profile: Option<&livi_output_proto::eq::Profile>) {
+        AudioPipelinePlayer::set_eq(self, profile)
+    }
+
     fn set_visualizer_enabled(&self, on: bool) {
         AudioPipelinePlayer::set_visualizer_enabled(self, on)
     }
@@ -49,6 +54,28 @@ impl Speaker for AudioPipelinePlayer {
     fn output_delay_ms(&self) -> Option<u32> {
         AudioPipelinePlayer::output_delay(self).and_then(|d| u32::try_from(d.as_millis()).ok())
     }
+
+    fn ahead_ms(&self) -> Option<u32> {
+        AudioPipelinePlayer::ahead(self).and_then(|d| u32::try_from(d.as_millis()).ok())
+    }
+
+    fn target_ms(&self) -> Option<u32> {
+        AudioPipelinePlayer::target_ms(self)
+    }
+
+    fn decoded(&self) -> Option<(u32, u8)> {
+        AudioPipelinePlayer::decoded(self)
+    }
+}
+
+impl crate::FilePlay for FileDecoder {
+    fn take_tags(&self) -> Option<livi_output_proto::audio::FileTags> {
+        FileDecoder::take_tags(self)
+    }
+
+    fn status(&self) -> crate::UrlStatus {
+        FileDecoder::status(self)
+    }
 }
 
 pub struct Gst;
@@ -56,6 +83,11 @@ pub struct Gst;
 impl Outside for Gst {
     type Plane = platform::Plane;
     type UrlPlayer = platform::Url;
+    type FilePlayer = FileDecoder;
+
+    fn open_file(&self, uri: &str, from: f64, push: livi_audio::file::Push) -> Option<FileDecoder> {
+        FileDecoder::open(uri, from, push)
+    }
     type Camera = platform::Camera;
     type Ears = Ears;
     type Speaker = AudioPipelinePlayer;
@@ -130,7 +162,8 @@ impl Outside for Gst {
             clock_rate: cfg.clock_rate,
             channels: cfg.channels,
             latency_ms: cfg.latency_ms,
-            realtime: cfg.realtime,
+            realtime: cfg.realtime == Some(true),
+            paced: cfg.paced,
             device: cfg.device.clone(),
             label: format!("{:?}", cfg.codec),
             codec_data: cfg.codec_data.clone(),
@@ -143,9 +176,10 @@ impl Outside for Gst {
         &self,
         key: [u8; 32],
         sink: Box<dyn AudioSink + Send>,
+        resend_port: u16,
     ) -> Option<(AudioEars, u16, u16)> {
         let stream = livi_audio::stream::AudioStream::new(key, sink);
-        match livi_audio::stream::receiver::AudioReceiver::new(stream) {
+        match livi_audio::stream::receiver::AudioReceiver::new(stream, resend_port) {
             Ok((r, data, control)) => Some((AudioEars(r), data, control)),
             Err(e) => {
                 eprintln!("[cp_audio] cannot listen: {e}");
@@ -169,8 +203,10 @@ impl Outside for Gst {
 
 pub fn probe() -> Probe {
     livi_video_player::ensure_init();
-    Probe::of(|codec| {
+    let mut probe = Probe::of(|codec| {
         let (hw, sw) = livi_video_player::probe(codec);
         Decoders { hw, sw }
-    })
+    });
+    probe.url = livi_video_player::plays_urls();
+    probe
 }

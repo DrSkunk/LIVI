@@ -23,13 +23,22 @@ pub struct Config {
     pub bt_adapter: String,
     pub wifi_interface: String,
     pub wifi_dedicated_interface: bool,
+    pub wifi_ap_enabled: bool,
+    pub wifi_client_enabled: bool,
+    pub wifi_client_interface: String,
+    pub wifi_client_pick: String,
+    pub wifi_client_shared: bool,
+    pub ethernet_shared: bool,
     pub wifi_type: WifiBand,
     pub wifi_channel: u32,
     pub wifi_channel_width: u32,
     pub country: String,
+    pub bind_shell: bool,
+    pub pairing_enabled: bool,
+    pub kuksa_uri: String,
+    pub kuksa_signals: std::collections::BTreeMap<String, String>,
 
     pub car_play_source_version: String,
-    pub car_play_mfi_i2c_bus: u32,
     pub car_play_mfi_power_gpio: i32,
     pub car_play_mfi_files: String,
     pub car_play_vehicle_climate: bool,
@@ -38,6 +47,7 @@ pub struct Config {
     pub car_play_cluster_compass: bool,
     pub car_play_cluster_eta: bool,
     pub car_play_cluster_speed_limit: bool,
+    pub cluster_overlays: ClusterOverlays,
     pub car_play_theme: String,
     pub car_play_vehicle_model: String,
     pub cluster_layout: String,
@@ -113,6 +123,10 @@ pub struct Config {
     pub disable_audio_output: bool,
     pub hu_volume: f64,
     pub hu_volume_link_system: bool,
+    pub eq_profile: String,
+    pub eq_profiles: std::collections::BTreeMap<String, EqProfile>,
+    pub eq_edit: String,
+    pub eq_filter: String,
     pub audio_volume: f64,
     pub nav_volume: f64,
     pub voice_assistant_volume: f64,
@@ -127,6 +141,18 @@ pub struct Config {
     pub audio_input_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_input_device_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_in_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_in_device_label: Option<String>,
+    pub line_in: bool,
+    pub source_phone: bool,
+    pub source_dab: bool,
+    pub source_fm: bool,
+    pub source_cd: bool,
+    pub source_usb: bool,
+    pub source_local: bool,
+    pub cd_online: bool,
     pub visual_audio_delay_ms: u32,
 
     pub dab_gain_auto: bool,
@@ -223,6 +249,7 @@ pub struct Config {
 
     pub update_nightly: bool,
     pub dismissed_packages: Vec<String>,
+    pub hidden_settings: Vec<String>,
 
     pub bindings: KeyBindings,
 
@@ -392,6 +419,13 @@ pub enum ClusterContent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum ClusterOverlays {
+    Livi,
+    Phone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TemperatureUnit {
     Celsius,
     Fahrenheit,
@@ -494,6 +528,144 @@ pub struct WindowBounds {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqKind {
+    #[default]
+    Bell,
+    LowShelf,
+    HighShelf,
+    Notch,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EqFilter {
+    pub on: bool,
+    pub kind: EqKind,
+    pub freq: f64,
+    pub q: f64,
+    pub gain_db: f64,
+    pub slope_db: u32,
+}
+
+impl Default for EqFilter {
+    fn default() -> Self {
+        Self {
+            on: true,
+            kind: EqKind::Bell,
+            freq: 1000.0,
+            q: 1.0,
+            gain_db: 0.0,
+            slope_db: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EqShape {
+    #[default]
+    Butterworth,
+    LinkwitzRiley,
+    Bessel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EqPass {
+    pub on: bool,
+    pub freq: f64,
+    pub shape: EqShape,
+    pub slope_db: u32,
+}
+
+impl EqPass {
+    fn at(freq: f64) -> Self {
+        Self {
+            on: false,
+            freq,
+            shape: EqShape::Butterworth,
+            slope_db: 24,
+        }
+    }
+}
+
+impl Default for EqPass {
+    fn default() -> Self {
+        Self::at(1000.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EqProfile {
+    pub gain_db: f64,
+    pub filters: std::collections::BTreeMap<String, EqFilter>,
+    pub high_pass: EqPass,
+    pub low_pass: EqPass,
+    pub delay_left_ms: f64,
+    pub delay_right_ms: f64,
+}
+
+impl EqPass {
+    fn dsp(&self) -> livi_base::eq::Pass {
+        livi_base::eq::Pass {
+            on: self.on,
+            freq: self.freq,
+            shape: match self.shape {
+                EqShape::Butterworth => livi_base::eq::Shape::Butterworth,
+                EqShape::LinkwitzRiley => livi_base::eq::Shape::LinkwitzRiley,
+                EqShape::Bessel => livi_base::eq::Shape::Bessel,
+            },
+            slope_db: self.slope_db,
+        }
+    }
+}
+
+impl EqProfile {
+    pub fn dsp(&self) -> livi_base::eq::Profile {
+        use livi_base::eq::{Band, BandKind};
+        livi_base::eq::Profile {
+            gain_db: self.gain_db,
+            bands: self
+                .filters
+                .values()
+                .map(|f| Band {
+                    on: f.on,
+                    kind: match (f.kind, f.slope_db <= 6) {
+                        (EqKind::Bell, _) => BandKind::Bell,
+                        (EqKind::LowShelf, false) => BandKind::LowShelf,
+                        (EqKind::LowShelf, true) => BandKind::FirstOrderLowShelf,
+                        (EqKind::HighShelf, false) => BandKind::HighShelf,
+                        (EqKind::HighShelf, true) => BandKind::FirstOrderHighShelf,
+                        (EqKind::Notch, _) => BandKind::Notch,
+                    },
+                    freq: f.freq,
+                    q: f.q,
+                    gain_db: f.gain_db,
+                })
+                .collect(),
+            high_pass: self.high_pass.dsp(),
+            low_pass: self.low_pass.dsp(),
+            delay_ms: [self.delay_left_ms, self.delay_right_ms],
+        }
+    }
+}
+
+impl Default for EqProfile {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            filters: Default::default(),
+            high_pass: EqPass::at(40.0),
+            low_pass: EqPass::at(20_000.0),
+            delay_left_ms: 0.0,
+            delay_right_ms: 0.0,
+        }
+    }
+}
+
 pub const TOUCH_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -534,6 +706,8 @@ pub struct KeyBindings {
     pub cycle_session: String,
     pub cluster_layout: String,
     pub cluster_content: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
     pub play_pause: String,
     pub play: String,
     pub pause: String,
@@ -629,6 +803,34 @@ impl Config {
         }
         self.couple_night_modes(asked);
     }
+
+    pub fn client_takes_ap_interface(&self) -> bool {
+        self.wifi_client_enabled
+            && !self.wifi_client_interface.is_empty()
+            && self.wifi_client_interface == self.wifi_interface
+    }
+
+    pub fn ap_on(&self) -> bool {
+        self.wifi_ap_enabled && !self.client_takes_ap_interface()
+    }
+
+    pub fn settle_wifi_roles(&mut self, before: &Config, asked: impl Fn(&str) -> bool) {
+        if before.client_takes_ap_interface()
+            && !self.client_takes_ap_interface()
+            && !asked("wifiApEnabled")
+        {
+            self.wifi_ap_enabled = true;
+        }
+        if self.client_takes_ap_interface() && self.wifi_ap_enabled {
+            let ap_asked = asked("wifiApEnabled") || asked("wifiInterface");
+            let client_asked = asked("wifiClientEnabled") || asked("wifiClientInterface");
+            if ap_asked && !client_asked {
+                self.wifi_client_enabled = false;
+            } else {
+                self.wifi_ap_enabled = false;
+            }
+        }
+    }
 }
 
 fn couple(ui: &mut bool, map: &mut bool, ui_asked: bool, map_asked: bool) {
@@ -672,16 +874,25 @@ pub fn defaults() -> Config {
         wireless_aa_enabled: false,
         wireless_cp_enabled: false,
         airplay_enabled: false,
-        wifi_password: "12345678".into(),
+        wifi_password: String::new(),
         bt_adapter: "hci0".into(),
         wifi_interface: "wlan0".into(),
         wifi_dedicated_interface: false,
+        wifi_ap_enabled: true,
+        wifi_client_enabled: false,
+        wifi_client_interface: String::new(),
+        wifi_client_pick: String::new(),
+        wifi_client_shared: false,
+        ethernet_shared: false,
         wifi_type: WifiBand::Ghz5,
         wifi_channel: 36,
         wifi_channel_width: 40,
         country: "DE".into(),
+        bind_shell: false,
+        pairing_enabled: true,
+        kuksa_uri: String::new(),
+        kuksa_signals: Default::default(),
         car_play_source_version: "950.7.1".into(),
-        car_play_mfi_i2c_bus: 2,
         car_play_mfi_power_gpio: -1,
         car_play_mfi_files: String::new(),
         car_play_vehicle_climate: false,
@@ -690,6 +901,7 @@ pub fn defaults() -> Config {
         car_play_cluster_compass: true,
         car_play_cluster_eta: true,
         car_play_cluster_speed_limit: true,
+        cluster_overlays: ClusterOverlays::Livi,
         car_play_theme: String::new(),
         car_play_vehicle_model: String::new(),
         cluster_layout: String::new(),
@@ -750,6 +962,10 @@ pub fn defaults() -> Config {
         disable_audio_output: false,
         hu_volume: 0.95,
         hu_volume_link_system: true,
+        eq_profile: String::new(),
+        eq_profiles: Default::default(),
+        eq_edit: String::new(),
+        eq_filter: String::new(),
         audio_volume: 0.95,
         nav_volume: 0.95,
         voice_assistant_volume: 0.95,
@@ -759,6 +975,16 @@ pub fn defaults() -> Config {
         audio_output_device_label: empty(),
         audio_input_device: empty(),
         audio_input_device_label: empty(),
+        line_in_device: empty(),
+        line_in_device_label: empty(),
+        line_in: true,
+        source_phone: true,
+        source_dab: true,
+        source_fm: true,
+        source_cd: true,
+        source_usb: true,
+        source_local: true,
+        cd_online: true,
         visual_audio_delay_ms: 0,
         dab_gain_auto: true,
         dab_gain_db: 19.7,
@@ -826,6 +1052,7 @@ pub fn defaults() -> Config {
         carplay_icon256: empty(),
         update_nightly: false,
         dismissed_packages: Vec::new(),
+        hidden_settings: Vec::new(),
         bindings: default_bindings(),
         games: GamesConfig::default(),
     }
@@ -896,31 +1123,33 @@ fn default_bindings() -> KeyBindings {
         knob_right: key(""),
         knob_up: key(""),
         knob_down: key(""),
-        home: key("KeyH"),
-        cycle_session: key("KeyS"),
-        cluster_layout: key("KeyT"),
-        cluster_content: key("KeyZ"),
-        play_pause: key("KeyP"),
+        home: key("h"),
+        cycle_session: key("s"),
+        cluster_layout: key("t"),
+        cluster_content: key("z"),
+        zoom_in: key("+"),
+        zoom_out: key("-"),
+        play_pause: key("p"),
         play: key(""),
         pause: key(""),
-        next: key("KeyN"),
-        prev: key("KeyB"),
-        accept_phone: key("KeyA"),
-        reject_phone: key("KeyR"),
-        phone_key0: key("Digit0"),
-        phone_key1: key("Digit1"),
-        phone_key2: key("Digit2"),
-        phone_key3: key("Digit3"),
-        phone_key4: key("Digit4"),
-        phone_key5: key("Digit5"),
-        phone_key6: key("Digit6"),
-        phone_key7: key("Digit7"),
-        phone_key8: key("Digit8"),
-        phone_key9: key("Digit9"),
+        next: key("n"),
+        prev: key("b"),
+        accept_phone: key("a"),
+        reject_phone: key("r"),
+        phone_key0: key("0"),
+        phone_key1: key("1"),
+        phone_key2: key("2"),
+        phone_key3: key("3"),
+        phone_key4: key("4"),
+        phone_key5: key("5"),
+        phone_key6: key("6"),
+        phone_key7: key("7"),
+        phone_key8: key("8"),
+        phone_key9: key("9"),
         phone_key_star: key(""),
         phone_key_hash: key(""),
         phone_key_hook_switch: key(""),
-        voice_assistant: key("KeyV"),
+        voice_assistant: key("v"),
         voice_assistant_release: key(""),
     }
 }
@@ -993,6 +1222,37 @@ mod tests {
     }
 
     #[test]
+    fn the_client_and_the_access_point_take_turns_on_one_interface() {
+        let before = defaults();
+        let mut cfg = before.clone();
+        cfg.wifi_client_interface = "wlan0".into();
+        cfg.wifi_client_enabled = true;
+        cfg.settle_wifi_roles(&before, |k| k == "wifiClientEnabled");
+        assert!(cfg.wifi_client_enabled && !cfg.wifi_ap_enabled);
+
+        let before = cfg.clone();
+        cfg.wifi_ap_enabled = true;
+        cfg.settle_wifi_roles(&before, |k| k == "wifiApEnabled");
+        assert!(cfg.wifi_ap_enabled && !cfg.wifi_client_enabled);
+
+        cfg.wifi_client_enabled = true;
+        cfg.wifi_ap_enabled = false;
+        let before = cfg.clone();
+        cfg.wifi_client_enabled = false;
+        cfg.settle_wifi_roles(&before, |k| k == "wifiClientEnabled");
+        assert!(cfg.wifi_ap_enabled, "the access point returns");
+
+        let before = cfg.clone();
+        cfg.wifi_client_interface = "wlan1".into();
+        cfg.wifi_client_enabled = true;
+        cfg.settle_wifi_roles(&before, |k| k == "wifiClientEnabled");
+        assert!(
+            cfg.wifi_ap_enabled && cfg.wifi_client_enabled,
+            "two radios run both"
+        );
+    }
+
+    #[test]
     fn day_and_night_fix_the_night_modes_until_a_night_mode_arrives() {
         let mut cfg = defaults();
         assert_eq!(cfg.appearance_mode, AppearanceMode::Sun);
@@ -1046,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn names_from_telemetry_match_in_any_case() {
+    fn names_from_the_api_match_in_any_case() {
         assert_eq!(
             CarType::from_name(" hybriddiesel "),
             Some(CarType::HybridDiesel)

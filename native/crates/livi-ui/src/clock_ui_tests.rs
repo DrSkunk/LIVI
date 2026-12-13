@@ -149,7 +149,9 @@ fn sidebar_clock_blink_does_not_move_the_digits_or_layout() {
             current.minute
         )
     );
-    assert_eq!(ui.global::<crate::DashState>().get_clock(), ui.get_clock());
+    let dashboard = ui.global::<crate::DashState>();
+    assert_eq!(dashboard.get_clock_h(), current.hour);
+    assert_eq!(dashboard.get_clock_m(), current.minute);
 
     for (width, height, scale) in [(1280, 400, 1.0_f32), (800, 240, 1.0), (960, 600, 1.5)] {
         window.dispatch_event(WindowEvent::ScaleFactorChanged {
@@ -516,8 +518,8 @@ fn clock_shows_one_centered_face_with_swipe_and_dot_selection() {
             ui.window().set_size(PhysicalSize::new(320, 200));
             ui.global::<Focus>().set_zone(FocusZone::None);
             let unfocused = render(&window);
-            assert!(super::key(&ui, &client, "ArrowRight", true, false));
-            assert!(super::key(&ui, &client, "ArrowRight", true, false));
+            assert!(super::key(&ui, &client, "ArrowRight", None, true, false));
+            assert!(super::key(&ui, &client, "ArrowRight", None, true, false));
             assert_eq!(ui.global::<Focus>().get_main_index(), 1);
             let focused = render(&window);
             assert!(
@@ -525,7 +527,7 @@ fn clock_shows_one_centered_face_with_swipe_and_dot_selection() {
                     > count_pixels(&unfocused, 320, 166..210, 152..196, orange),
                 "the focused dot should have a visible D-pad focus ring"
             );
-            assert!(super::key(&ui, &client, "Enter", true, false));
+            assert!(super::key(&ui, &client, "Enter", None, true, false));
         } else if id == 5 {
             click(&window, 734.0, 374.0);
         } else if id <= 2 {

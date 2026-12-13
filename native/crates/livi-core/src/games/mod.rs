@@ -334,24 +334,8 @@ pub(crate) mod tests {
         };
         State {
             front: livi,
-            sessions: Default::default(),
-            now_playing: Default::default(),
-            local_music: Default::default(),
-            video_playback: None,
-            telemetry: Default::default(),
-            navigation: Default::default(),
-            system: Default::default(),
-            devices: Default::default(),
-            update: Default::default(),
-            cluster: Default::default(),
-            dab: Default::default(),
-            fm: Default::default(),
-            games: Default::default(),
-            minidsp: Default::default(),
-            network: Default::default(),
-            cameras: Vec::new(),
-            mfi: Default::default(),
             config: crate::files::config_file::defaults(),
+            ..State::default()
         }
     }
 

@@ -15,6 +15,7 @@ use livi_aa_stack::commands::{Command, TouchAction, TouchItem};
 use livi_aa_stack::driver::SessionCmd;
 use livi_aa_stack::manager::{AaCmd, AaEvent, AaHandle, SessionId as AaId};
 use livi_aa_stack::media::AudioKind as AaKind;
+use livi_core_proto::apply;
 use livi_core_proto::config::{Config, KeyBindings};
 use livi_core_proto::helper_events::{HelperKind, NowPlayingPatch};
 use livi_core_proto::ids::Ids;
@@ -28,6 +29,7 @@ use livi_cp::hid::{KnobState, media_button, telephony_button};
 use livi_cp::manager::{CallPhase, CpCmd, CpEvent, CpHandle, HelperPresence, Presence, SessionId};
 use livi_cp::stack::{AudioKind, StackCmd, Touch};
 use livi_cp::ui_sync::{self, Appearance, PhoneChoice};
+use livi_cp::vehicle_state::StreamLevels;
 use livi_media::output::OutputEvent;
 use livi_media::planes::{ClusterPlanes, Crop, MainPlane};
 use livi_output_proto::{PLANE_AIRPLAY, PLANE_MAIN};
@@ -40,13 +42,22 @@ use crate::files::status_file::Activity;
 use crate::helper;
 use crate::hub::Hub;
 use crate::update::UpdateAsk;
-use crate::vehicle::aa_telemetry::{self, AaTelemetry};
-use crate::vehicle::cp_telemetry::{CpTelemetry, FROM_CARPLAY};
-use crate::vehicle::telemetry::{CLIMATE, NOTIFICATION, SOURCE};
+use crate::vehicle::aa_signals::AaSignals;
+use crate::vehicle::cp_signals::CpSignals;
 use hands_free::{Back, HandsFree, Io};
 use theme_catalog::ThemeId;
 
 pub use ap::ApEvent;
+
+static FOREGROUND: std::sync::OnceLock<broadcast::Sender<()>> = std::sync::OnceLock::new();
+
+fn foreground() -> &'static broadcast::Sender<()> {
+    FOREGROUND.get_or_init(|| broadcast::channel(1).0)
+}
+
+pub fn foregrounded() {
+    let _ = foreground().send(());
+}
 
 mod aa;
 pub mod airplay;
@@ -60,10 +71,10 @@ pub mod cp_radio;
 pub mod hands_free;
 mod input;
 pub mod nav_text;
-mod players;
 mod screens;
 mod sessions;
 mod state;
+#[cfg_attr(not(feature = "net"), allow(dead_code, unused_imports))]
 pub mod theme_catalog;
 
 const RAMP_DOWN_MS: u32 = 500;
@@ -169,6 +180,26 @@ struct Entry {
     navigation: Navigation,
 }
 
+impl Entry {
+    fn new(index: u32, link: Link, transport: Transport, device: &Ids) -> Self {
+        let mut entry = Self {
+            index,
+            link,
+            transport,
+            device: Ids::default(),
+            active: false,
+            video: false,
+            duck_level: 1.0,
+            duck_ramp_ms: RAMP_UP_MS,
+            now_playing: NowPlaying::default(),
+            video_playback: None,
+            navigation: Navigation::default(),
+        };
+        entry.device.merge(device);
+        entry
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Levels {
     music: f64,
@@ -220,6 +251,8 @@ enum Key {
     CycleSession,
     ClusterLayout,
     ClusterContent,
+    ZoomIn,
+    ZoomOut,
     PlayPause,
     Play,
     Pause,
@@ -245,6 +278,8 @@ impl Key {
                 | Key::AcceptPhone
                 | Key::RejectPhone
                 | Key::VoiceAssistant
+                | Key::ZoomIn
+                | Key::ZoomOut
         )
     }
 
@@ -260,67 +295,87 @@ impl Key {
     }
 }
 
-fn bound(b: &KeyBindings, code: &str) -> Option<Key> {
+fn keys(b: &KeyBindings) -> [(&'static str, &String, Key); 39] {
     use telephony_button as t;
-    let table = [
-        (&b.up, Key::Up),
-        (&b.down, Key::Down),
-        (&b.left, Key::Left),
-        (&b.right, Key::Right),
-        (&b.select_up, Key::SelectUp),
-        (&b.select_down, Key::SelectDown),
-        (&b.back, Key::Back),
-        (&b.knob_left, Key::KnobLeft),
-        (&b.knob_right, Key::KnobRight),
-        (&b.knob_up, Key::KnobUp),
-        (&b.knob_down, Key::KnobDown),
-        (&b.home, Key::Home),
-        (&b.cycle_session, Key::CycleSession),
-        (&b.cluster_layout, Key::ClusterLayout),
-        (&b.cluster_content, Key::ClusterContent),
-        (&b.play_pause, Key::PlayPause),
-        (&b.play, Key::Play),
-        (&b.pause, Key::Pause),
-        (&b.next, Key::Next),
-        (&b.prev, Key::Prev),
-        (&b.accept_phone, Key::AcceptPhone),
-        (&b.reject_phone, Key::RejectPhone),
-        (&b.phone_key0, Key::Phone(t::KEY0)),
-        (&b.phone_key1, Key::Phone(t::KEY0 + 1)),
-        (&b.phone_key2, Key::Phone(t::KEY0 + 2)),
-        (&b.phone_key3, Key::Phone(t::KEY0 + 3)),
-        (&b.phone_key4, Key::Phone(t::KEY0 + 4)),
-        (&b.phone_key5, Key::Phone(t::KEY0 + 5)),
-        (&b.phone_key6, Key::Phone(t::KEY0 + 6)),
-        (&b.phone_key7, Key::Phone(t::KEY0 + 7)),
-        (&b.phone_key8, Key::Phone(t::KEY0 + 8)),
-        (&b.phone_key9, Key::Phone(t::KEY0 + 9)),
-        (&b.phone_key_star, Key::Phone(t::STAR)),
-        (&b.phone_key_hash, Key::Phone(t::POUND)),
-        (&b.phone_key_hook_switch, Key::Phone(t::HOOK_SWITCH)),
-        (&b.voice_assistant, Key::VoiceAssistant),
-        (&b.voice_assistant_release, Key::VoiceAssistantRelease),
-    ];
-    table
+    [
+        ("up", &b.up, Key::Up),
+        ("down", &b.down, Key::Down),
+        ("left", &b.left, Key::Left),
+        ("right", &b.right, Key::Right),
+        ("selectUp", &b.select_up, Key::SelectUp),
+        ("selectDown", &b.select_down, Key::SelectDown),
+        ("back", &b.back, Key::Back),
+        ("knobLeft", &b.knob_left, Key::KnobLeft),
+        ("knobRight", &b.knob_right, Key::KnobRight),
+        ("knobUp", &b.knob_up, Key::KnobUp),
+        ("knobDown", &b.knob_down, Key::KnobDown),
+        ("home", &b.home, Key::Home),
+        ("cycleSession", &b.cycle_session, Key::CycleSession),
+        ("clusterLayout", &b.cluster_layout, Key::ClusterLayout),
+        ("clusterContent", &b.cluster_content, Key::ClusterContent),
+        ("zoomIn", &b.zoom_in, Key::ZoomIn),
+        ("zoomOut", &b.zoom_out, Key::ZoomOut),
+        ("playPause", &b.play_pause, Key::PlayPause),
+        ("play", &b.play, Key::Play),
+        ("pause", &b.pause, Key::Pause),
+        ("next", &b.next, Key::Next),
+        ("prev", &b.prev, Key::Prev),
+        ("acceptPhone", &b.accept_phone, Key::AcceptPhone),
+        ("rejectPhone", &b.reject_phone, Key::RejectPhone),
+        ("phoneKey0", &b.phone_key0, Key::Phone(t::KEY0)),
+        ("phoneKey1", &b.phone_key1, Key::Phone(t::KEY0 + 1)),
+        ("phoneKey2", &b.phone_key2, Key::Phone(t::KEY0 + 2)),
+        ("phoneKey3", &b.phone_key3, Key::Phone(t::KEY0 + 3)),
+        ("phoneKey4", &b.phone_key4, Key::Phone(t::KEY0 + 4)),
+        ("phoneKey5", &b.phone_key5, Key::Phone(t::KEY0 + 5)),
+        ("phoneKey6", &b.phone_key6, Key::Phone(t::KEY0 + 6)),
+        ("phoneKey7", &b.phone_key7, Key::Phone(t::KEY0 + 7)),
+        ("phoneKey8", &b.phone_key8, Key::Phone(t::KEY0 + 8)),
+        ("phoneKey9", &b.phone_key9, Key::Phone(t::KEY0 + 9)),
+        ("phoneKeyStar", &b.phone_key_star, Key::Phone(t::STAR)),
+        ("phoneKeyHash", &b.phone_key_hash, Key::Phone(t::POUND)),
+        (
+            "phoneKeyHookSwitch",
+            &b.phone_key_hook_switch,
+            Key::Phone(t::HOOK_SWITCH),
+        ),
+        ("voiceAssistant", &b.voice_assistant, Key::VoiceAssistant),
+        (
+            "voiceAssistantRelease",
+            &b.voice_assistant_release,
+            Key::VoiceAssistantRelease,
+        ),
+    ]
+}
+
+fn bound(b: &KeyBindings, code: &str) -> Option<Key> {
+    keys(b)
         .into_iter()
-        .find(|(c, _)| !c.is_empty() && c.as_str() == code)
-        .map(|(_, key)| key)
+        .find(|(_, c, _)| !c.is_empty() && c.as_str() == code)
+        .map(|(_, _, key)| key)
 }
 
-fn reversing(telemetry: &Map<String, Value>) -> Option<bool> {
-    match telemetry.get("reverse").and_then(Value::as_bool) {
-        Some(reverse) => Some(reverse),
-        None => telemetry
-            .get("gear")
-            .map(|g| aa_telemetry::gear(Some(g), None) == Some(aa_telemetry::REVERSE)),
-    }
+fn named(b: &KeyBindings, binding: &str) -> Option<Key> {
+    keys(b)
+        .into_iter()
+        .find(|(name, _, _)| *name == binding)
+        .map(|(_, _, key)| key)
 }
 
-pub fn start_page(cfg: &Config, last: Option<&str>) -> String {
-    if cfg.start_page == "last" {
-        last.unwrap_or("/").to_string()
+fn reversing(signals: &Map<String, Value>) -> Option<bool> {
+    livi_core_proto::signals::gear(signals)
+        .map(|g| matches!(g, livi_core_proto::signals::Gear::Reverse(_)))
+}
+
+pub fn start_page(cfg: &Config, last: Option<&str>, source: Option<&str>) -> String {
+    let page = if cfg.start_page == "last" {
+        last.unwrap_or("/")
     } else {
-        cfg.start_page.clone()
+        &cfg.start_page
+    };
+    match (page, source) {
+        ("/media", Some(source)) => source.to_string(),
+        _ => page.to_string(),
     }
 }
 
@@ -363,9 +418,11 @@ pub struct Drivers {
     pub aa_crop: watch::Receiver<Option<Crop>>,
     pub phone_io: mpsc::UnboundedSender<Io>,
     pub phone_back: mpsc::UnboundedReceiver<Back>,
-    pub telemetry: mpsc::UnboundedSender<Value>,
+    pub publish: mpsc::UnboundedSender<Value>,
     pub settings: mpsc::UnboundedSender<Value>,
     pub themes: PathBuf,
+    pub mfi_chip: PathBuf,
+    pub ui_keys: broadcast::Sender<String>,
 }
 
 pub struct Projection {
@@ -375,7 +432,7 @@ pub struct Projection {
     aa_crop: watch::Receiver<Option<Crop>>,
     phone_io: mpsc::UnboundedSender<Io>,
     phone_back: Option<mpsc::UnboundedReceiver<Back>>,
-    telemetry: mpsc::UnboundedSender<Value>,
+    publish: mpsc::UnboundedSender<Value>,
     settings: mpsc::UnboundedSender<Value>,
     hands_free: HandsFree,
     aa_spawned: HashMap<AaId, (bool, Option<String>)>,
@@ -385,6 +442,7 @@ pub struct Projection {
     devices: Devices,
     cluster_on: bool,
     sessions: Vec<Entry>,
+    waiting: Vec<Entry>,
     next_index: u32,
     video_owner: Option<Link>,
     levels: Levels,
@@ -395,20 +453,27 @@ pub struct Projection {
     attention: Option<(Attention, Front)>,
     bindings: KeyBindings,
     config_seen: Config,
-    telemetry_seen: Map<String, Value>,
+    signals_seen: Map<String, Value>,
     reversing: bool,
+    local_video: Option<VideoPlayback>,
     camera_found: bool,
-    cp_telemetry: CpTelemetry,
-    aa_telemetry: AaTelemetry,
+    cp_signals: CpSignals,
+    aa_signals: AaSignals,
     bye: Option<oneshot::Sender<()>>,
     activity: Option<watch::Sender<Activity>>,
     apply_due: Option<tokio::time::Instant>,
+    clock: crate::gnss::clock::Held,
     cluster: Cluster,
     themes: PathBuf,
+    mfi_chip: PathBuf,
+    ui_keys: broadcast::Sender<String>,
     theme_asked: String,
     theme_ready: (mpsc::UnboundedSender<Theme>, mpsc::UnboundedReceiver<Theme>),
     radio: Option<mpsc::UnboundedSender<crate::radio::RadioAsk>>,
-    players: players::Players,
+    line: Option<mpsc::UnboundedSender<crate::line::LineAsk>>,
+    cd: Option<mpsc::UnboundedSender<crate::cd::CdAsk>>,
+    files: Option<mpsc::UnboundedSender<crate::local::FilesAsk>>,
+    router: Arc<crate::media::Router>,
     ap_events: Option<mpsc::UnboundedReceiver<ApEvent>>,
     ap_peers: HashMap<u64, ap::ApPeer>,
     ap_audio: Option<Arc<crate::projection::airplay::ApAudio>>,
@@ -427,10 +492,12 @@ pub enum UiCommand {
     MoveClusterLayout(String, i32),
     ShowClusterLayout(String, bool),
     ApplySettings,
+    HoldClock(crate::gnss::clock::Pick),
     SelectDevice(String),
     ForgetDevice(String),
     CameraFound(bool),
     OpenApp(String),
+    PressKey(String),
 }
 
 fn kept_cluster(cfg: &Config, theme: Theme) -> Cluster {
@@ -451,10 +518,19 @@ pub struct UiAsks {
     pub activity: watch::Sender<Activity>,
     pub games: Option<crate::games::GamesAsks>,
     pub radio: Option<crate::radio::RadioAsks>,
+    pub line: Option<crate::line::LineAsks>,
+    pub cd: Option<crate::cd::CdAsks>,
+    pub files: Option<crate::local::FilesAsks>,
+    pub router: Arc<crate::media::Router>,
     pub radio_from_phone: mpsc::UnboundedSender<crate::radio::RadioAsk>,
+    pub line_from_phone: mpsc::UnboundedSender<crate::line::LineAsk>,
+    pub cd_from_phone: mpsc::UnboundedSender<crate::cd::CdAsk>,
+    pub files_from_phone: mpsc::UnboundedSender<crate::local::FilesAsk>,
     pub input_from_compositor: mpsc::UnboundedSender<Input>,
     pub commands_back: mpsc::UnboundedSender<UiCommand>,
     pub ap_ready: watch::Receiver<bool>,
+    pub ui_keys: broadcast::Sender<String>,
+    pub blur: Option<mpsc::UnboundedReceiver<livi_core_proto::message::Blur>>,
 }
 
 pub struct UiSenders {
@@ -469,7 +545,13 @@ pub struct UiSenders {
     pub activity: watch::Receiver<Activity>,
     pub games: mpsc::UnboundedSender<crate::games::GamesAsk>,
     pub radio: mpsc::UnboundedSender<crate::radio::RadioAsk>,
+    pub line: mpsc::UnboundedSender<crate::line::LineAsk>,
+    pub cd: mpsc::UnboundedSender<crate::cd::CdAsk>,
+    pub files: mpsc::UnboundedSender<crate::local::FilesAsk>,
+    pub router: Arc<crate::media::Router>,
     pub ap_ready: watch::Sender<bool>,
+    pub ui_keys: broadcast::Sender<String>,
+    pub blur: mpsc::UnboundedSender<livi_core_proto::message::Blur>,
 }
 
 pub struct DongleAsks {
@@ -490,7 +572,13 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
     let (activity_tx, activity_rx) = watch::channel(Activity::default());
     let (games_tx, games_rx) = mpsc::unbounded_channel();
     let (radio_tx, radio_rx) = mpsc::unbounded_channel();
+    let (line_tx, line_rx) = mpsc::unbounded_channel();
+    let (cd_tx, cd_rx) = mpsc::unbounded_channel();
+    let (files_tx, files_rx) = mpsc::unbounded_channel();
+    let router = Arc::new(crate::media::Router::default());
     let (ap_ready_tx, ap_ready_rx) = watch::channel(true);
+    let ui_keys = broadcast::channel(8).0;
+    let (blur_tx, blur_rx) = mpsc::unbounded_channel();
     let feed = spectrum::Feed::new();
     (
         UiSenders {
@@ -505,7 +593,13 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
             activity: activity_rx,
             games: games_tx,
             radio: radio_tx.clone(),
+            line: line_tx.clone(),
+            cd: cd_tx.clone(),
+            files: files_tx.clone(),
+            router: router.clone(),
             ap_ready: ap_ready_tx,
+            ui_keys: ui_keys.clone(),
+            blur: blur_tx,
         },
         UiAsks {
             wants: wants_rx,
@@ -516,10 +610,19 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
             activity: activity_tx,
             games: Some(games_rx),
             radio: Some(radio_rx),
+            line: Some(line_rx),
+            cd: Some(cd_rx),
+            files: Some(files_rx),
+            router,
             radio_from_phone: radio_tx,
+            line_from_phone: line_tx,
+            cd_from_phone: cd_tx,
+            files_from_phone: files_tx,
             input_from_compositor: input_tx,
             commands_back: commands_tx,
             ap_ready: ap_ready_rx,
+            ui_keys,
+            blur: Some(blur_rx),
         },
         DongleAsks {
             radios: dongle_rx,
@@ -545,11 +648,13 @@ impl Projection {
             aa_crop,
             phone_io,
             phone_back,
-            telemetry,
+            publish,
             settings,
             themes,
+            mfi_chip,
+            ui_keys,
         } = drivers;
-        let cp_telemetry = CpTelemetry::new(devices.helper.clone());
+        let cp_signals = CpSignals::new(devices.helper.clone());
         let cfg = hub.config();
         cp.send(CpCmd::NightModes(cfg.night_modes()));
         let cluster_on = shows_cluster(&wants);
@@ -563,7 +668,7 @@ impl Projection {
             aa_crop,
             phone_io,
             phone_back: Some(phone_back),
-            telemetry,
+            publish,
             settings,
             hands_free: HandsFree::default(),
             aa_spawned: HashMap::new(),
@@ -573,6 +678,7 @@ impl Projection {
             devices,
             cluster_on,
             sessions: Vec::new(),
+            waiting: Vec::new(),
             next_index: 1,
             video_owner: None,
             levels: Levels::from(&cfg),
@@ -582,21 +688,28 @@ impl Projection {
             asked: wants,
             attention: None,
             bindings: cfg.bindings.clone(),
-            telemetry_seen: hub.watch().borrow().telemetry.clone(),
+            signals_seen: hub.watch().borrow().signals.clone(),
+            local_video: None,
             reversing: false,
             camera_found: false,
             config_seen: cfg,
-            cp_telemetry,
-            aa_telemetry: AaTelemetry::default(),
+            cp_signals,
+            aa_signals: AaSignals::default(),
             bye: None,
             activity: None,
             apply_due: None,
+            clock: Default::default(),
             cluster,
             themes,
+            mfi_chip,
+            ui_keys,
             theme_asked: String::new(),
             theme_ready: mpsc::unbounded_channel(),
             radio: None,
-            players: players::Players::default(),
+            line: None,
+            cd: None,
+            files: None,
+            router: Arc::default(),
             ap_events: None,
             ap_peers: HashMap::new(),
             ap_audio: None,
@@ -623,6 +736,7 @@ impl Projection {
         let mut created = Some(self.plane.player_created());
         let mut host = Some(self.plane.host_events());
         let mut cluster_created = Some(self.clusters.player_created());
+        let mut foreground = foreground().subscribe();
         let mut back = self
             .phone_back
             .take()
@@ -636,6 +750,11 @@ impl Projection {
         self.devices.ap_ready(*asks.ap_ready.borrow_and_update());
         self.activity = Some(asks.activity);
         self.radio = Some(asks.radio_from_phone);
+        self.line = Some(asks.line_from_phone);
+        self.cd = Some(asks.cd_from_phone);
+        self.files = Some(asks.files_from_phone);
+        self.router = asks.router.clone();
+        let mut phone_cmds = self.router.register(crate::media::Kind::Phone);
         let mut keep = tokio::time::interval(hands_free::KEEP_EVERY);
         keep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -645,6 +764,11 @@ impl Projection {
                     None => return,
                 },
                 Some(ev) = aa_events.recv() => self.on_aa(ev),
+                Some(cmd) = phone_cmds.recv() => {
+                    if let crate::media::Command::Media(control) = cmd {
+                        self.media(control);
+                    }
+                }
                 Some(ev) = ap_events.recv() => self.on_ap(ev),
                 Some(answer) = back.recv() => self.on_back(answer),
                 Some(theme) = themes.recv() => self.theme_fetched(theme),
@@ -692,10 +816,12 @@ impl Projection {
                         self.arrange_dashboard(self.cluster.switched(&layout, on));
                     }
                     UiCommand::ApplySettings => self.apply_settings(),
+                    UiCommand::HoldClock(pick) => self.hold_clock(pick),
                     UiCommand::SelectDevice(id) => self.select_device(&id),
                     UiCommand::ForgetDevice(id) => self.forget_device(&id),
                     UiCommand::CameraFound(found) => self.camera_found(found),
                     UiCommand::OpenApp(target) => self.open_app(&target),
+                    UiCommand::PressKey(binding) => self.press_named(&binding),
                 },
                 Some(input) = asks.input.recv() => self.input(input),
                 Some(done) = asks.goodbye.recv() => self.goodbye(done),
@@ -704,17 +830,12 @@ impl Projection {
                     if changed.is_err() {
                         return;
                     }
-                    let (cfg, telemetry, phone, radio) = {
+                    let (cfg, signals, local) = {
                         let s = state.borrow_and_update();
-                        (
-                            s.config.clone(),
-                            s.telemetry.clone(),
-                            s.now_playing.playing == Some(true),
-                            s.dab.playing || s.fm.playing,
-                        )
+                        (s.config.clone(), s.signals.clone(), state::local_video(&s.files))
                     };
-                    self.on_state(cfg, telemetry);
-                    self.follow_players(phone, radio);
+                    self.on_state(cfg, signals);
+                    self.on_local_video(local);
                 }
                 made = next_of(&mut created) => match made {
                     Ok(()) => self.keyframe(),
@@ -741,6 +862,12 @@ impl Projection {
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => cluster_created = None,
                 },
+                fg = foreground.recv() => {
+                    if fg.is_ok() {
+                        self.plane.refresh();
+                        self.clusters.refresh();
+                    }
+                }
             }
         }
     }

@@ -424,17 +424,17 @@ mod tests {
             Reading::Lambda(1.0),
             Reading::KnockLevels(12.34, 23.45),
         ];
-        let mut snap = crate::vehicle::telemetry::Snapshot::new();
+        let mut readings_by_key = serde_json::Map::new();
         for reading in readings {
             let patch = fresh.seen(reading, t0).unwrap();
-            crate::vehicle::telemetry::merge(&mut snap, &patch);
+            readings_by_key.extend(patch.as_object().unwrap().clone());
             assert_eq!(fresh.seen(reading, t0), None);
         }
-        assert_eq!(snap["oilPressureKpa"], 400.0);
-        assert_eq!(snap["knock1Db"], 12.34);
-        assert_eq!(snap["knock2Db"], 23.45);
+        assert_eq!(readings_by_key["oilPressureKpa"], 400.0);
+        assert_eq!(readings_by_key["knock1Db"], 12.34);
+        assert_eq!(readings_by_key["knock2Db"], 23.45);
         assert!(
-            !snap.contains_key("afr"),
+            !readings_by_key.contains_key("afr"),
             "no fuel-independent AFR conversion"
         );
         assert_eq!(fresh.seen(Reading::BatteryV(14.2), t0 + STALE / 2), None);
@@ -481,14 +481,6 @@ mod tests {
         );
         assert_eq!(fresh.clear(), None);
         assert_eq!(fresh.next_deadline(STALE), None);
-    }
-
-    #[test]
-    fn a_null_takes_the_value_out_of_the_telemetry() {
-        let mut snap = crate::vehicle::telemetry::Snapshot::new();
-        crate::vehicle::telemetry::merge(&mut snap, &json!({ "rpm": 3000.0 }));
-        crate::vehicle::telemetry::merge(&mut snap, &json!({ "rpm": null }));
-        assert_eq!(snap["rpm"].as_f64(), None);
     }
 
     #[test]

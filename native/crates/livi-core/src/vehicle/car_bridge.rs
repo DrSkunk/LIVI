@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use crate::projection::nav_text::{self, Language};
 use crate::server::Core;
 use crate::system::serial::Port;
+use crate::vehicle::api::{full, list_of};
 
 const PRODUCT: &str = "LIVI Bridge";
 const RETRY: Duration = Duration::from_secs(3);
@@ -103,11 +104,10 @@ fn nav(rows: &mut Rows, nav: &Navigation, language: Language) {
 }
 
 fn clock(epoch: f64) -> Option<String> {
-    let t = epoch as libc::time_t;
     // SAFETY: an all-zero tm is valid, localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+    if unsafe { libc::localtime_r(&(epoch as _), &mut tm) }.is_null() {
         return None;
     }
     Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
@@ -133,30 +133,12 @@ fn parse(line: &str) -> FromBridge {
 }
 
 fn car(rest: &str) -> Option<Value> {
-    let (key, raw) = rest.split_once(' ')?;
+    let (path, raw) = rest.split_once(' ')?;
     let raw = raw.trim();
-    let name = |part: &str| {
-        let mut chars = part.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    let parts: Vec<&str> = key.split('.').collect();
-    if raw.is_empty() || parts.len() > 2 || !parts.iter().all(|p| name(p)) {
-        return None;
-    }
-    let value = match raw {
-        "true" => json!(true),
-        "false" => json!(false),
-        _ => match raw.parse::<f64>() {
-            Ok(n) if n.is_finite() && n.fract() == 0.0 && n.abs() < 9e15 => json!(n as i64),
-            Ok(n) if n.is_finite() => json!(n),
-            _ => json!(raw),
-        },
-    };
-    Some(match parts.as_slice() {
-        [group, field] => json!({ *group: { *field: value } }),
-        _ => json!({ key: value }),
-    })
+    let named = path
+        .split('.')
+        .all(|part| part.chars().next().is_some_and(|c| c.is_ascii_alphabetic()));
+    (named && !raw.is_empty()).then(|| json!({ full(path): list_of(raw) }))
 }
 
 fn split_lines(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
@@ -235,14 +217,22 @@ pub async fn run(core: Arc<Core>, car_data: mpsc::UnboundedSender<Value>) {
     loop {
         let now = {
             let s = state.borrow_and_update();
-            (
-                s.now_playing.clone(),
-                s.navigation.clone(),
-                s.config.language.clone(),
-                s.config.display_brightness,
-            )
+            let same = seen.as_ref().is_some_and(|(np, nav, lang, b)| {
+                *np == s.now_playing
+                    && *nav == s.navigation
+                    && *lang == s.config.language
+                    && *b == s.config.display_brightness
+            });
+            (!same).then(|| {
+                (
+                    s.now_playing.clone(),
+                    s.navigation.clone(),
+                    s.config.language.clone(),
+                    s.config.display_brightness,
+                )
+            })
         };
-        if seen.as_ref() != Some(&now) {
+        if let Some(now) = now {
             let (np, navigation, language, brightness) = &now;
             let language = Language::of(language);
             rows.set("name", "LIVI");
@@ -345,6 +335,8 @@ fn flush(port: &mut Option<Port>, rows: &mut Rows) {
 
 #[cfg(test)]
 mod tests {
+    use livi_core_proto::vss::paths as p;
+
     use super::*;
 
     #[test]
@@ -372,24 +364,27 @@ mod tests {
             FromBridge::Button(MediaControl::PlayPause)
         );
         assert_eq!(
-            parse("car speed 42"),
-            FromBridge::Car(json!({ "speed": 42 }))
+            parse("car Speed 42"),
+            FromBridge::Car(json!({ p::Speed: 42 }))
         );
         assert_eq!(
-            parse("car gps.lat 52.5"),
-            FromBridge::Car(json!({ "gps": { "lat": 52.5 } }))
+            parse("car Vehicle.CurrentLocation.Latitude 52.5"),
+            FromBridge::Car(json!({ p::CurrentLocation::Latitude: 52.5 }))
         );
         assert_eq!(
-            parse("car reverse true"),
-            FromBridge::Car(json!({ "reverse": true }))
+            parse("car Powertrain.Transmission.SelectedGear -1"),
+            FromBridge::Car(json!({ p::Powertrain::Transmission::SelectedGear: -1 }))
         );
-        assert_eq!(parse("car gear D"), FromBridge::Car(json!({ "gear": "D" })));
+        assert_eq!(
+            parse("car Cabin.Infotainment.HMI.DayNightMode NIGHT"),
+            FromBridge::Car(json!({ p::Cabin::Infotainment::HMI::DayNightMode: "NIGHT" }))
+        );
         for unused in [
             "power on",
             "remote up",
             "car 1x 2",
-            "car a.b.c 1",
-            "car speed",
+            "car a..b 1",
+            "car Speed",
             "button x",
         ] {
             assert_eq!(parse(unused), FromBridge::Unused, "{unused}");

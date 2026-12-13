@@ -191,6 +191,44 @@ pub fn schema() -> Node {
                     CustomPage::Obd2Info,
                 ),
             ]).icon("haltechCan"),
+            Node::select(
+                Label::new("settings.clusterOverlays", "Cluster Overlays"),
+                "clusterOverlays",
+                vec![
+                    choice(
+                        Label::new("settings.clusterOverlaysLivi", "LIVI"),
+                        OptionValue::Text("livi"),
+                    ),
+                    choice(
+                        Label::new("settings.clusterOverlaysPhone", "Phone"),
+                        OptionValue::Text("phone"),
+                    ),
+                ],
+            )
+            .icon("clusterOverlays")
+            .display_value()
+            .page(Label::new("settings.clusterOverlays", "Cluster Overlays")),
+            Node::checkbox(
+                Label::new("settings.clusterCompass", "Compass"),
+                "carPlayClusterCompass",
+            )
+            .icon("compass"),
+            Node::checkbox(
+                Label::new("settings.clusterEta", "Arrival Time"),
+                "carPlayClusterEta",
+            )
+            .icon("eta"),
+            Node::checkbox(
+                Label::new("settings.clusterSpeedLimit", "Speed Limit"),
+                "carPlayClusterSpeedLimit",
+            )
+            .icon("speedLimit"),
+            Node::text(
+                Label::new("settings.kuksaUri", "KUKSA Databroker"),
+                "kuksaUri",
+            )
+            .icon("kuksa")
+            .page(Label::new("settings.kuksaUri", "KUKSA Databroker")),
             Node::custom(
                 Label::new("settings.carData", "Car Data"),
                 "carType",

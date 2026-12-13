@@ -10,19 +10,24 @@ import "fonts/D-DIN-400.otf";
 import "fonts/D-DIN-700.otf";
 import { Theme, Ui } from "theme.slint";
 import { Focus, FocusZone } from "focus.slint";
-import { Nav, Page, PhoneState, SidebarClock, TabData } from "nav.slint";
-import { MediaPage, MediaSource, MediaText, Press, DabState, StationData, LocalMusicRow } from "media.slint";
-import { ProjectionPage, TouchPhase } from "projection.slint";
-import { SettingsView, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData } from "settings/view.slint";
-import { Dashboard, DashState, GaugeData, CapData, TrailData, LabelData, LaneData, LaneArrowData, LampData } from "dashboard.slint";
-import { LevelOverlay, PhoneOverlay, PowerOverlay, OverlayState } from "overlays.slint";
-import { MaskData, ViewArea } from "mask.slint";
-import { TouchCalibration, TouchCalibrationState } from "touch_calibration.slint";
 import { GamesPage, GamesState, GamesText, GameData, ControllerData } from "games.slint";
 import { MiniDspPage, MiniDspState, DspPhase, DspPresetData, DspControlData } from "minidsp.slint";
 import { ClockFace, ClockPage, ClockText } from "clock.slint";
+import { Nav, Page, PhoneState, SidebarClock, TabData } from "nav.slint";
+import { MediaPage, MediaSource, MediaText, Press, DabState, StationData, SourceData } from "media.slint";
+import { SpectrumState } from "media_parts.slint";
+import { ProjectionPage, TouchPhase } from "projection.slint";
+import { VideoControls, VideoHeld } from "video_controls.slint";
+import { SettingsView, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, WheelData } from "settings/view.slint";
+import { Band, Dashboard, DashState, GaugeData, CapData, TrailData, LabelData, LaneData, LaneArrowData, LampData } from "dashboard.slint";
+import { LevelOverlay, PhoneOverlay, PowerOverlay, OverlayState } from "overlays.slint";
+import { MaskData, ViewArea } from "mask.slint";
+import { TouchCalibration, TouchCalibrationState } from "touch_calibration.slint";
+import { Keyboard, KeyboardMode, KeyKind, KeyData, KeyRow } from "keyboard.slint";
+import { InteractionPage, InteractionState, InteractionChoice } from "interaction.slint";
 
-export { Theme, Focus, FocusZone, Page, PhoneState, TabData, TouchPhase, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, MediaSource, MediaText, Press, DabState, StationData, DashState, GaugeData, CapData, TrailData, LabelData, LaneData, LaneArrowData, LampData, OverlayState, MaskData, ViewArea, TouchCalibrationState, SidebarClock, LocalMusicRow, MiniDspState, DspPhase, DspPresetData, DspControlData, GamesState, GamesText, GameData, ControllerData, ClockFace, ClockText }
+export { Theme, Ui, Focus, FocusZone, Page, PhoneState, TabData, TouchPhase, SpectrumState, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, WheelData, MediaSource, MediaText, Press, DabState, StationData, SourceData, Band, DashState, GaugeData, CapData, TrailData, LabelData, LaneData, LaneArrowData, LampData, OverlayState, MaskData, ViewArea, TouchCalibrationState, Keyboard, KeyboardMode, KeyKind, KeyData, KeyRow, InteractionState, InteractionChoice }
+export { SidebarClock, MiniDspState, DspPhase, DspPresetData, DspControlData, GamesState, GamesText, GameData, ControllerData, ClockFace, ClockText }
 
 export component AppWindow inherits Window {
     in-out property <Page> page: Page.media;
@@ -48,6 +53,7 @@ export component AppWindow inherits Window {
     in property <float> video-elapsed-ms;
     in property <float> video-total-ms;
     in property <bool> mirrored;
+    in property <bool> local-video;
     in property <bool> held;
     in-out property <bool> mirror-shown: true;
     in-out property <int> mirror-idle;
@@ -65,22 +71,7 @@ export component AppWindow inherits Window {
     in property <float> elapsed-ms;
     in property <float> total-ms;
     in property <bool> can-seek;
-    in property <bool> local-music-active;
-    in property <bool> local-music-browsing;
-    in property <string> local-music-parent;
-    in property <string> local-music-folder;
-    in property <[LocalMusicRow]> local-music-entries;
-    in property <string> local-music-error;
-    in property <string> local-music-eject-device;
-    in property <bool> local-music-ejecting;
-    in property <string> music-sync-phase: "idle";
-    in property <string> music-sync-code;
-    in property <string> music-sync-verification;
-    in property <string> music-sync-website;
-    in property <string> music-sync-last-file;
-    in property <string> music-sync-error;
     in-out property <bool> show-spectrum;
-    in property <[float]> bands;
 
     callback page-chosen(Page);
     callback touch(TouchPhase, float, float);
@@ -93,25 +84,17 @@ export component AppWindow inherits Window {
     callback next();
     callback seek(float);
     callback spectrum-changed(bool);
-    callback local-music();
-    callback local-item(string, string);
-    callback local-back();
-    callback local-refresh();
-    callback local-eject();
-    callback music-sync-start();
-    callback music-sync-approve();
-    callback music-sync-reject();
-    callback music-sync-stop();
     callback clock-style-picked(ClockFace);
 
     property <bool> nav-hidden: (root.page == Page.projection && root.phone == PhoneState.streaming)
+        || (root.page == Page.media && root.local-video)
         || (root.page == Page.clock && root.clock-auto-hide && root.nav-asleep);
     property <bool> nav-asleep;
 
     public function wake-nav() {
         root.nav-asleep = false;
         DashState.dots-shown = true;
-        if (root.page == Page.telemetry || (root.page == Page.clock && root.clock-auto-hide)) {
+        if (root.page == Page.dashboard || (root.page == Page.clock && root.clock-auto-hide)) {
             nav-timer.start();
             nav-timer.restart();
         } else {
@@ -124,7 +107,7 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.stop();
-            if (root.page == Page.telemetry) {
+            if (root.page == Page.dashboard) {
                 root.nav-asleep = true;
                 DashState.dots-shown = false;
             } else if (root.page == Page.clock && root.clock-auto-hide) {
@@ -169,7 +152,14 @@ export component AppWindow inherits Window {
         root.wake-nav();
     }
 
-    if root.page == Page.telemetry: Dashboard {
+    property <bool> banded: root.page == Page.dashboard && DashState.enabled && DashState.strip;
+    changed banded => {
+        if !self.banded {
+            DashState.band({});
+        }
+    }
+
+    if root.page == Page.dashboard: Dashboard {
         x: root.content-left;
         y: root.content-top;
         width: root.content-width;
@@ -227,7 +217,25 @@ export component AppWindow inherits Window {
                 mirror-idle <=> root.mirror-idle;
                 mirror-leave => { root.mirror-leave(); }
             }
-            if root.page == Page.media: MediaPage {
+            if root.page == Page.media && root.local-video: Rectangle {
+                if root.held: VideoHeld {}
+                VideoControls {
+                    x: root.view-area.left * 1phx;
+                    y: root.view-area.top * 1phx;
+                    width: max(1px, parent.width - (root.view-area.left + root.view-area.right) * 1phx);
+                    height: max(1px, parent.height - (root.view-area.top + root.view-area.bottom) * 1phx);
+                    playing: root.video-playing;
+                    elapsed-ms: root.video-elapsed-ms;
+                    total-ms: root.video-total-ms;
+                    can-seek: root.video-total-ms > 0;
+                    shown <=> root.mirror-shown;
+                    idle <=> root.mirror-idle;
+                    play-pause => { root.video-play-pause(); }
+                    seek(f) => { root.video-seek(f); }
+                    close => { root.video-close(); }
+                }
+            }
+            if root.page == Page.media && !root.local-video: MediaPage {
                 width: parent.width;
                 height: parent.height;
                 track-title: root.track-title;
@@ -241,36 +249,12 @@ export component AppWindow inherits Window {
                 elapsed-ms: root.elapsed-ms;
                 total-ms: root.total-ms;
                 can-seek: root.can-seek;
-                local-music-active: root.local-music-active;
-                local-music-browsing: root.local-music-browsing;
-                local-music-parent: root.local-music-parent;
-                local-music-folder: root.local-music-folder;
-                local-music-entries: root.local-music-entries;
-                local-music-error: root.local-music-error;
-                local-music-eject-device: root.local-music-eject-device;
-                local-music-ejecting: root.local-music-ejecting;
-                music-sync-phase: root.music-sync-phase;
-                music-sync-code: root.music-sync-code;
-                music-sync-verification: root.music-sync-verification;
-                music-sync-website: root.music-sync-website;
-                music-sync-last-file: root.music-sync-last-file;
-                music-sync-error: root.music-sync-error;
                 show-spectrum <=> root.show-spectrum;
-                bands: root.bands;
                 play-pause => { root.play-pause(); }
                 prev => { root.prev(); }
                 next => { root.next(); }
                 seek(f) => { root.seek(f); }
                 spectrum-changed(on) => { root.spectrum-changed(on); }
-                local-music => { root.local-music(); }
-                local-item(id, kind) => { root.local-item(id, kind); }
-                local-back => { root.local-back(); }
-                local-refresh => { root.local-refresh(); }
-                local-eject => { root.local-eject(); }
-                music-sync-start => { root.music-sync-start(); }
-                music-sync-approve => { root.music-sync-approve(); }
-                music-sync-reject => { root.music-sync-reject(); }
-                music-sync-stop => { root.music-sync-stop(); }
             }
             if root.page == Page.clock: ClockPage {
                 width: parent.width;
@@ -292,6 +276,10 @@ export component AppWindow inherits Window {
                 height: parent.height;
             }
             if root.page == Page.settings: SettingsView {
+                width: parent.width;
+                height: parent.height;
+            }
+            if root.page == Page.interaction: InteractionPage {
                 width: parent.width;
                 height: parent.height;
             }
@@ -346,6 +334,13 @@ export component SecondaryWindow inherits Window {
     in property <string> empty-label: "No content on this screen";
     default-font-family: Theme.font-family;
     background: root.has-dashboard ? transparent : #000000;
+
+    property <bool> banded: root.has-dashboard && DashState.enabled && DashState.strip;
+    changed banded => {
+        if !self.banded {
+            DashState.band({});
+        }
+    }
 
     if root.has-dashboard: Dashboard {
         width: root.width;

@@ -3,6 +3,7 @@
 // Additional terms: see NOTICE
 
 use super::*;
+use livi_core_proto::state::{MediaCaps, Player};
 
 impl Projection {
     pub(super) fn upsert(&mut self, link: Link, transport: Transport, device: &Ids) -> u32 {
@@ -30,21 +31,9 @@ impl Projection {
             None => {
                 let index = self.next_index;
                 self.next_index += 1;
-                let mut entry = Entry {
-                    index,
-                    link,
-                    transport,
-                    device: Ids::default(),
-                    active: false,
-                    video: false,
-                    duck_level: 1.0,
-                    duck_ramp_ms: RAMP_UP_MS,
-                    now_playing: NowPlaying::default(),
-                    video_playback: None,
-                    navigation: Navigation::default(),
-                };
-                entry.device.merge(device);
-                self.sessions.push(entry);
+                self.sessions
+                    .push(Entry::new(index, link, transport, device));
+                self.apply_when_idle();
                 index
             }
         };
@@ -53,6 +42,33 @@ impl Projection {
         }
         self.changed();
         index
+    }
+
+    pub(super) fn wait_for(&mut self, link: Link, transport: Transport, device: &Ids) {
+        match self.waiting.iter_mut().find(|s| s.link == link) {
+            Some(s) => {
+                s.transport = transport;
+                s.device.merge(device);
+            }
+            None => self.waiting.push(Entry::new(0, link, transport, device)),
+        }
+        self.publish();
+    }
+
+    pub(super) fn arrived(&mut self, link: Link, device: &Ids) {
+        let Some(i) = self.waiting.iter().position(|s| s.device.overlaps(device)) else {
+            return;
+        };
+        let early = self.waiting.remove(i);
+        self.tell(early.link, Do::Close);
+        if let Some(s) = self.by_link(link) {
+            let mut known = early.device;
+            known.merge(&s.device);
+            s.device = known;
+            s.now_playing = early.now_playing;
+            s.navigation = early.navigation;
+        }
+        self.publish();
     }
 
     pub(super) fn video_up(&mut self, link: Link) {
@@ -130,6 +146,10 @@ impl Projection {
 
     pub(super) fn close_by_link(&mut self, link: Link) {
         let Some(i) = self.sessions.iter().position(|s| s.link == link) else {
+            if let Some(i) = self.waiting.iter().position(|s| s.link == link) {
+                self.waiting.remove(i);
+                self.publish();
+            }
             return;
         };
         let closed = self.sessions.remove(i);
@@ -238,7 +258,7 @@ impl Projection {
 
     pub(super) fn targets(&self) -> Vec<(String, Option<String>)> {
         let on_cable = |mac: &str| {
-            self.sessions.iter().any(|s| {
+            self.sessions.iter().chain(&self.waiting).any(|s| {
                 s.transport == Transport::Usb
                     && s.device
                         .bt_mac
@@ -279,6 +299,12 @@ impl Projection {
                 self.activate(index);
             }
             None => {
+                if let Some((position, _)) = self.ap_session_of(&ids) {
+                    let index = self.sessions[position as usize - 1].index;
+                    println!("[core] picked {id}, session #{index}");
+                    self.activate(index);
+                    return;
+                }
                 let entry = self.devices.registry.by_id(id);
                 let protocol = entry.and_then(|e| e.view_protocol());
                 let mac = entry
@@ -299,6 +325,10 @@ impl Projection {
         let Some(gone) = self.devices.registry.forget(id) else {
             return;
         };
+        if let Some((position, _)) = self.ap_session_of(&gone.ids()) {
+            let link = self.sessions[position as usize - 1].link;
+            self.tell(link, Do::Close);
+        }
         if let Some(i) = self.by_identity(&gone.ids()) {
             let session = self.sessions[i].link;
             println!(
@@ -315,6 +345,11 @@ impl Projection {
                 }
             });
         }
+        for s in &self.waiting {
+            if s.device.overlaps(&gone.ids()) {
+                self.tell(s.link, Do::Close);
+            }
+        }
         if let Some(mac) = gone.bt_mac() {
             tokio::spawn(self.devices.shared.clone().unpair(mac.to_string()));
         }
@@ -322,7 +357,9 @@ impl Projection {
     }
 
     pub(super) fn publish(&mut self) {
-        let mut list = devices::views(&self.devices.registry, &|ids| self.session_of(ids));
+        let mut list = devices::views(&self.devices.registry, &|ids| {
+            self.session_of(ids).or_else(|| self.ap_session_of(ids))
+        });
         list.extend(self.ap_views());
         list.sort_by_key(|v| v.session.unwrap_or(u32::MAX));
         let targets = self.targets();
@@ -335,7 +372,8 @@ impl Projection {
         let sessions = Sessions {
             active,
             video,
-            held: video && active == Some(Protocol::Airplay) && !self.cp_telemetry.video_allowed(),
+            held: !self.cp_signals.video_allowed()
+                && (self.local_video.is_some() || video && active == Some(Protocol::Airplay)),
             position: position.map_or(0, |i| i as u32 + 1),
             total: self.sessions.len() as u32,
         };
@@ -352,9 +390,14 @@ impl Projection {
                 )
             })
             .unwrap_or_default();
+        let video_playback = self.local_video.or(video_playback);
         written_out(
             &mut navigation,
             nav_text::Language::of(&self.config_seen.language),
+        );
+        self.router.report(
+            crate::media::Kind::Phone,
+            active.map(|p| phone_now(now_playing, p)),
         );
         let (asked, video) = (self.wants.main, sessions.video);
         self.hub.update(|s| {
@@ -374,15 +417,25 @@ impl Projection {
             s.front.cluster = cluster;
             s.front.aux = aux;
             s.sessions = sessions;
-            s.local_music.phone_now_playing = Some(now_playing.clone());
-            if !s.local_music.active {
-                s.now_playing = now_playing;
-            }
-            s.local_music.audio_level = self.level(AudioKind::Media);
             s.video_playback = video_playback;
             s.navigation = navigation;
             s.devices = list;
             s.cluster = self.cluster.clone();
         });
+    }
+}
+
+fn phone_now(now: NowPlaying, on: Protocol) -> NowPlaying {
+    let seek = matches!(on, Protocol::Carplay | Protocol::Airplay);
+    NowPlaying {
+        player: Some(Player::Phone),
+        can: MediaCaps {
+            pause: true,
+            next: true,
+            previous: true,
+            seek,
+            ..Default::default()
+        },
+        ..now
     }
 }

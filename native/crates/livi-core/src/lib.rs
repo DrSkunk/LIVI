@@ -13,46 +13,63 @@ use livi_core_proto::state::{Front, PerScreen, State};
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
 
+mod app;
 mod audio;
 mod camera;
 mod can_telemetry;
+mod cd;
 mod devices;
 mod dongle;
 mod files;
+#[cfg(feature = "net")]
 mod fonts;
 mod games;
 mod gnss;
 mod haltech_can;
 mod helper;
+#[cfg(feature = "net")]
 mod http;
 mod hub;
+mod library;
+mod line;
 mod livi_os;
-mod local_music;
+mod local;
+mod media;
 mod mfi;
 mod minidsp;
-mod music_sync;
 mod network;
 mod obd2;
 mod os_readiness;
 mod os_update;
+mod pairing;
 mod projection;
+mod queue;
 mod radio;
+pub mod removable;
 pub mod resources;
 mod server;
 mod services;
 mod sun_schedule;
 mod system;
+#[cfg(feature = "uart-module")]
+mod uart_module;
 mod ui;
+#[cfg_attr(not(feature = "net"), allow(dead_code, unused_imports))]
 mod update;
 mod vehicle;
 
+pub use app::main;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use audio::device_volume::{DeviceVolume, register as set_device_volume};
 use devices::Shared;
-use files::config_file::{CAR_NAME_MAX, ConfigFile, HostFacts};
+use files::config_file::{Board, CAR_NAME_MAX, ConfigFile, HostFacts};
 pub use files::log_file;
 pub use files::paths::Paths;
 pub use helper::Helper;
 use hub::Hub;
 pub use livi_media::output::{InProcessOutput, OutputBackend};
+pub use projection::foregrounded;
 pub use resources::Resources;
 use server::Core;
 use services::Services;
@@ -62,7 +79,9 @@ pub use system::host::set_screen;
 pub use system::hwaddr::set_bt_mac;
 pub use system::power;
 pub use update::{Install, Installer};
-pub use vehicle::telemetry_cli;
+#[cfg(in_process)]
+pub use vehicle::api::publish_from_host;
+pub use vehicle::api_cli;
 
 pub enum Exit {
     Quit,
@@ -96,33 +115,31 @@ pub async fn run(
     res: Resources,
     stop: impl Future<Output = ()>,
 ) -> Result<Exit, String> {
-    // WebRTC's DTLS verifier needs a process default; keep reqwest's existing provider.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let installed = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        if installed.is_err() && rustls::crypto::CryptoProvider::get_default().is_none() {
-            return Err("Cannot initialize the TLS cryptography provider".into());
-        }
-    }
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let paths = &instance.paths;
 
     let host = HostFacts {
         car_name: system::host::hostname().and_then(|h| system::host::car_name(&h, CAR_NAME_MAX)),
-        panel_px: system::host::panel_native_px(),
+        panel: system::host::panel_native(),
     };
-    let config_file = ConfigFile::new(paths.config.clone(), paths.config_backup.clone());
+    let config_file = ConfigFile::new(paths.config.clone(), paths.config_backup.clone())
+        .with_board(Board::from_env());
     let config = config_file.load(&host);
     let user_data = paths
         .config
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let saved = files::state_files::saved(&user_data);
-    let resume_radio = saved.radio;
-    let start = projection::start_page(&config, saved.ui_path.as_deref());
+    let mut saved = files::state_files::saved(&user_data);
+    let (resume_radio, resume_media) = (saved.radio, saved.media.take());
+    let last_source = saved.last_source.clone();
+    let start = projection::start_page(
+        &config,
+        saved.ui_path.as_deref(),
+        saved.last_source.as_deref(),
+    );
     let wants = projection::first_wants(&start);
-    let local_music_audio_level = config.audio_volume;
     let livi = PerScreen {
         main: Front::Livi,
         cluster: Front::Livi,
@@ -133,12 +150,10 @@ pub async fn run(
         front: livi,
         sessions: Default::default(),
         now_playing: Default::default(),
-        local_music: livi_core_proto::state::LocalMusic {
-            audio_level: local_music_audio_level,
-            ..Default::default()
-        },
+        audio: None,
         video_playback: None,
-        telemetry: Default::default(),
+        signals: Default::default(),
+        gnss: Default::default(),
         navigation: Default::default(),
         system: livi_core_proto::state::System {
             start_page: start,
@@ -150,6 +165,11 @@ pub async fn run(
         dab: Default::default(),
         games: Default::default(),
         fm: Default::default(),
+        line: Default::default(),
+        cd: Default::default(),
+        files: Default::default(),
+        library: Default::default(),
+        interaction: None,
         cameras: Vec::new(),
         mfi: Default::default(),
         minidsp: Default::default(),
@@ -173,21 +193,56 @@ pub async fn run(
     println!("[core] listening on {}", socket.display());
 
     tokio::spawn(dongle::run(core.hub.clone(), dongle_asks));
+    tokio::spawn(core.clone().save_on_apply());
     tokio::spawn(system::wifi_options::follow(core.clone()));
     let (inside, inside_rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(vehicle::telemetry::run(core.clone(), inside_rx, saved));
+    let (outside, outside_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (phone, phone_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(vehicle::api::run(
+        core.clone(),
+        vehicle::api::Sources {
+            inside: inside_rx,
+            outside: outside_rx,
+            phone: phone_rx,
+        },
+        saved,
+        user_data.join("api"),
+    ));
     tokio::spawn(gnss::run(core.clone(), inside.clone()));
-    tokio::spawn(sun_schedule::run(core.clone(), inside.clone()));
+    tokio::spawn(sun_schedule::run(core.clone()));
+    tokio::spawn(can_telemetry::run(core.clone(), outside.clone()));
+    #[cfg(in_process)]
+    tokio::spawn(vehicle::api::forward_host(inside.clone()));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    tokio::spawn(vehicle::car_bridge::run(core.clone(), inside.clone()));
-    tokio::spawn(can_telemetry::run(core.clone(), inside.clone()));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::spawn(vehicle::car_bridge::run(core.clone(), outside.clone()));
+    #[cfg(feature = "kuksa")]
+    tokio::spawn(vehicle::kuksa::run(
+        core.clone(),
+        user_data.join("kuksa"),
+        outside.clone(),
+    ));
+    drop(outside);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android"
+    ))]
     tokio::spawn(audio::system_volume::follow(core.clone()));
+    #[cfg(target_os = "linux")]
+    tokio::spawn(system::backlight::follow(core.clone()));
+    #[cfg(feature = "uart-module")]
+    tokio::spawn(system::keys::follow(core.clone()));
+    #[cfg(feature = "uart-module")]
+    uart_module::start();
+    #[cfg(feature = "net")]
     tokio::spawn(update::run(
         core.clone(),
         update_asks,
         res.installer.clone(),
     ));
+    #[cfg(not(feature = "net"))]
+    drop(update_asks);
     if let Some(asks) = core.take_os_update_asks() {
         tokio::spawn(os_update::run(core.clone(), asks));
     }
@@ -199,8 +254,9 @@ pub async fn run(
     {
         tokio::spawn(network::run(core.clone(), asks));
     }
+    #[cfg(feature = "net")]
     tokio::spawn(fonts::follow(core.clone(), user_data.join("fonts")));
-    files::state_files::start(&core, core.activity(), &user_data);
+    files::state_files::start(&core, core.activity(), &user_data, last_source);
     tokio::spawn(audio::audio_devices::follow(
         core.hub.clone(),
         res.gstreamer.clone(),
@@ -240,6 +296,15 @@ pub async fn run(
         if cfg!(target_os = "linux") && system::wifi_ap::wanted(&core.hub.config()) {
             core.ap_ready().send_replace(false);
         }
+        if cfg!(target_os = "linux") {
+            let (asks, heard) = tokio::sync::mpsc::unbounded_channel();
+            let _ = core.wifi_asks.set(asks);
+            tokio::spawn(system::wifi_client::serve(
+                core.clone(),
+                privileged.clone(),
+                heard,
+            ));
+        }
         tokio::spawn(system::wifi_ap::follow(core.clone(), privileged));
     }
     audio::host_output::prepare(&core.hub).await;
@@ -259,31 +324,18 @@ pub async fn run(
         core.hub.clone(),
         quit.clone(),
         asks,
-        core.take_local_music_asks()
-            .ok_or("local music player asks were already taken")?,
-        inside,
+        phone,
         settings,
         resume_radio,
+        resume_media,
     );
-    let (music_sync_stop, music_sync_shutdown) = tokio::sync::oneshot::channel();
-    let music_sync = tokio::spawn(music_sync::run(
-        core.clone(),
-        user_data.join("music-sync.json"),
-        core.take_music_sync_asks()
-            .ok_or("music sync asks were already taken")?,
-        music_sync_shutdown,
-    ));
-
     tokio::select! {
         _ = server::serve(core.clone(), listener) => {}
         _ = stop => {}
         _ = quit.notified() => println!("[core] stopping"),
     }
+    core.flush_config();
     let _ = tokio::time::timeout(Duration::from_secs(2), system::gvfs_guard::stop()).await;
-    let _ = music_sync_stop.send(());
-    if let Err(error) = music_sync.await {
-        eprintln!("[music-sync] service stopped unexpectedly: {error}");
-    }
     goodbye(&core).await;
     services.stop().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), system::wifi_ap::release_for_quit()).await;

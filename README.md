@@ -10,7 +10,9 @@ LIVI is an open-source Apple CarPlay and Android Auto head unit built in Rust wi
 >
 > Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
 
-It runs on Linux desktops and embedded boards as well as on macOS and Android. A native zero-copy GStreamer pipeline handles hardware-decoded video and low-latency audio. Multitouch and D-Pad navigation are built in, and it works even on very small embedded and OEM displays.
+It runs on Linux desktops and embedded boards as well as on macOS, Android and iOS. A native zero-copy GStreamer pipeline handles hardware-decoded video and low-latency audio. Multitouch and D-Pad navigation are built in, and it works even on very small embedded and OEM displays.
+
+LIVI also comes as a fully embedded system on mainline Linux: [LIVI OS](LIVI-OS.md)
 
 ## Project Status
 
@@ -23,78 +25,22 @@ It runs on Linux desktops and embedded boards as well as on macOS and Android. A
 
 - **Apple CarPlay** (wired & wireless) on Linux, Mac and Android
 - **Android Auto** (wired & wireless) on Linux, Mac and Android - wireless on Mac requires a LIVI Link
-- **AirPlay** audio and Screen Mirroring on Linux, Mac and Android
+- **AirPlay 2** audio streaming and Screen Mirroring on Linux, Mac and Android
 
-## Local Music
+## Media Sources
 
-On LIVI OS, choose **Local Music** from the existing Media page to browse and play music alongside the normal CarPlay and Android Auto media controls. The library scans `/data/livi/music` and USB volumes mounted under `/run/livi-media`; USB music remains read-only. MP3, FLAC, WAV/WAVE, AAC/M4A, Ogg, Opus, and relative-path M3U/M3U8 playlists are supported when their codecs are available. USB sticks show up and disappear on their own when plugged in or pulled; refresh after copying new files to internal storage.
+- **Phone**: carplay, android auto and AirPlay
+- **DAB+** and **FM** via USB RTL-SDR
+- **CD**: audio CDs from a USB drive, track names and covers optional via online database
+- **USB**: music and video from USB drives
+- **Local**: music and video from the user's Music and Videos folders
+- **Line in**: any audio input, e.g. a USB sound card
 
-Open a USB source (or a folder inside it) and choose **Eject USB** before unplugging. This stops and joins local playback, deactivates and closes its host audio stream, and waits for serialized library scans before invoking `sudo -n /usr/libexec/livi-media-eject DEVICE`. `DEVICE` is the kernel basename, e.g. `sda1` (partition) or `sdb` (whole-device filesystem), not a `/dev/` path. Only currently mounted read-only USB sources are offered; internal music cannot be ejected. All local playback stops, even if a playlist spans sources. On failure, the library shows the helper error; do not unplug until eject succeeds. Eject requires the LIVI OS helper and its sudo policy.
-
-### Wireless music transfer
-
-The website and transfer client live in
-[DrSkunk/livi-music](https://github.com/DrSkunk/livi-music). The static client
-is deployed to GitHub Pages at <https://drskunk.github.io/livi-music/>. Both the
-browser and LIVI use the free, shared PeerJS Cloud service at `0.peerjs.com` to
-exchange WebRTC connection details; no signaling server needs to be hosted.
-PeerJS's public STUN/TURN defaults are used for network traversal. Music travels
-over an end-to-end-encrypted WebRTC data channel directly when possible, or
-through TURN when necessary. PeerJS Cloud and its public TURN service are
-best-effort and have no uptime guarantee.
-
-To set it up:
-
-1. Open **Media → Local Music → Wireless sync**. LIVI connects to PeerJS Cloud
-   and displays the website link with its random, temporary PeerJS ID.
-2. Open that full link on the phone or computer. Enter the six-digit pairing
-   code shown on LIVI; it confirms the browser is connecting to the intended
-   session. The random ID is carried in the URL fragment and is not sent to
-   GitHub Pages.
-3. Compare the eight-character verification code shown on both devices and
-   tap **Allow** on LIVI only if they match. The pairing window lasts five
-   minutes and permits one browser. Stop the session when finished.
-
-PeerJS Cloud is public infrastructure. LIVI's random 128-bit ID limits
-unsolicited connection attempts, but a person who obtains the link can still
-request a connection. Never approve a mismatched verification code.
-
-Optional configuration can be written to
-`/data/livi/config/LIVI/music-sync.json`:
-
-```json
-{
-  "webUrl": "https://drskunk.github.io/livi-music/",
-  "iceServers": []
-}
-```
-
-`webUrl` defaults to the URL above. Empty or omitted `iceServers` uses PeerJS's
-public STUN/TURN defaults. To override them, specify entries such as
-`{"urls":["turn:relay.example.net:3478"],"username":"...","credential":"..."}`.
-`LIVI_MUSIC_WEB_URL` and JSON `LIVI_MUSIC_ICE_SERVERS` environment variables
-override the file. A legacy `signalUrl` entry is ignored. The file must have
-no group/other permissions if it contains TURN credentials; use mode `0600`
-and ownership by `livi`.
-
-Choose files or a folder to preview titles, artists, albums and embedded
-artwork before upload; audio preview depends on browser codec support. Existing
-files are never overwritten, and uploads go only to internal storage, not USB.
-Folder selection retains relative paths and existing playlists can be uploaded
-alongside music. The browser does not delete, rename, or download library files.
-Each file is limited to 2 GiB and requires at least 128 MiB of free space after
-the transfer. Interrupted uploads can resume when the same file is selected
-again. Partials remain in `/data/livi/.livi-music-transfer` and consume space;
-after stopping sync, an administrator can remove unwanted `.part` files there.
-
-### First-release limitations
-
-- Local playback follows the projection media volume and duck requests. Incoming phone-music focus does **not** automatically pause local playback or guarantee exclusive output; select **Phone** to stop local audio before starting phone music. Call/navigation interruption is limited to the existing projection duck signals; there is no complete call-pause/resume policy.
-- Local playback uses embedded title, artist and album tags when available, with
-  filename fallback. Local now-playing album art, gapless playback and
-  persistent queues/positions are not implemented. Libraries are rescanned, not
-  continuously synchronized.
-- Linux AppImage startup configures core's bundled GStreamer loader and plugin paths before exec; macOS packaging relinks core against the bundle. Rebuild GStreamer bundles with the updated music plugin list before packaging; old bundles may lack decoders/demuxers.
+The upstream **Local** and **USB** sources replace the fork's Local Music library and wireless
+transfer. To keep using music in `/data/livi/music`, set `XDG_MUSIC_DIR` for the account running
+LIVI or move the files to that account's Music folder. No files are migrated automatically.
+On Linux, the USB source discovers media mounted below `/media`, `/run/media`, or `/mnt`;
+existing `/run/livi-media` mounts are not discovered by the upstream source.
 
 ## Native Apple CarPlay Ultra
 
@@ -123,23 +69,21 @@ Wireless CarPlay requires a Bluetooth and a Wi-Fi interface. Both can come from 
 
 ## MFi Authentication
 
-CarPlay requires the accessory to authenticate against the phone. The usual way is an Apple **MFi authentication coprocessor**, a hardware chip that cannot be emulated and that LIVI neither ships nor bypasses. Two routes:
+CarPlay requires the accessory to authenticate against the phone. The usual way is an Apple **MFi authentication coprocessor**, a hardware chip that cannot be emulated and that LIVI neither ships nor bypasses. Three routes:
 
-- **On the board**: a coprocessor wired to the I²C bus
-- **Over the network**: a [LIVI Link](LIVI-LINK.md)
+- MFi coprocessor on the I²C bus
+- [LIVI Link](LIVI-LINK.md)
+- Certificate import
 
-Both routes work on Linux. A Mac has no I²C bus to put a coprocessor on, so there the LIVI Link is the only one.
+Certificate import is supported under Settings → General → MFi → Certificate. The files are not part of LIVI and are neither shipped nor distributed with it.
 
-LIVI does not support Apple's Basic Accessory Authentication on MacOS, but may in the future.
+LIVI does not support Apple's Basic Accessory Authentication on macOS, but may in the future.
 
-For a chip on the board, configuration (`config.json`):
+## AirPlay 2 Audio
 
-| Key                   | Default | Description                          |
-| --------------------- | ------- | ------------------------------------ |
-| `carPlayMfiI2cBus`    | `2`     | I²C bus number the coprocessor is on |
-| `carPlayMfiPowerGpio` | `21`    | GPIO that powers the coprocessor     |
+Buffered AirPlay 2 audio uses PTP to follow the sender's clock. LIVI binds the PTP ports (319/320) only while a stream is playing. If that fails, e.g. on Android without root, it falls back to the local clock.
 
-Without one of these, native CarPlay is unavailable. All Android Auto paths work regardless.
+Realtime streams (Spotify, for example) don't use PTP. LIVI holds the latency the iPhone requests instead.
 
 ## Wireless
 
@@ -150,6 +94,8 @@ Wireless CarPlay and wireless Android Auto are enabled separately, so a head uni
 The Wi-Fi page sets the band, password, channel and country for the access point and picks the Wi-Fi interface. The Bluetooth adapter is picked next to it, under Connections.
 
 Dedicated Interface reserves the Wi-Fi adapter for the access point and brings it up during boot, out of NetworkManager's hands. Without it the access point is started on demand and the interface is handed back afterwards, which keeps it available for normal networking but costs a moment on the first connection.
+
+With Share Internet in the Wi-Fi or Ethernet settings, the host's uplink is shared with clients connected to the access point.
 
 Configure under Settings → General → Connections.
 
@@ -241,80 +187,76 @@ system clock, NTP in sync (systemd-timesyncd or chrony), the GPS receiver discip
 clock, or the clock having been set or confirmed by an iPhone at CarPlay start. Until then
 the last state is kept.
 
-## Dashboard
+## Digital Signal Processing
 
-The Dashboard is the car's instrument cluster. It comes in layouts, built the way a car maker's CarPlay theme is: each layout decides where the gauges, the speed and the warning lights sit and whether the phone's cluster stream runs behind them. With a car maker's theme on the phone, the palette picked there colours the gauges. Step through the layouts with the page dots, a swipe or the Cluster Layout key (default T). LIVI comes back with the layout and the palette picked last.
+LIVI has a parametric EQ to tune the sound to the car.
 
-The dashboard is a WIP. While the IPC/socket telemetry payload already supports many signals, the UI exposes only a subset. Widgets and layouts will be extended over time.
+Add as many filters as needed: bell, low shelf and high shelf with 6 or 12 dB/oct, and notch, each with its own frequency, gain and Q. A high pass and a low pass come on top, as Butterworth, Linkwitz-Riley or Bessel with 6 to 48 dB/oct. An overall gain and a separate delay for the left and right channel complete the set, so the stereo image can be centred on the driver.
 
-### Haltech CAN V2
+The resulting curve is drawn live while editing, with every filter marked by its number at its frequency.
 
-LIVI can listen to a Haltech ECU's CAN V2 broadcast on `can0` (1 Mbit/s) and feed the engine
-speed (frame 0x360) and the vehicle speed (0x370) into the telemetry, for the Dashboard and the
-phone's cluster. Turn it on under Settings → Car → Receive Haltech CAN V2 telemetry. LIVI only
-listens, it reads `candump -L can0,360:7FF,370:7FF` (`can-utils`, with `can0` already up), on
-LIVI OS the image's `/usr/libexec/livi-can-capture`. A value with no frame for 1.5 s is cleared.
+EQs are saved as named sets. The active one applies to every audio stream LIVI plays, and can be switched from the settings or through the [API](API.md) with `Vehicle.Cabin.Infotainment.Media.EqProfile`. Without an active EQ the stage is skipped.
 
-For the Raspberry Pi Haltech CAN V2 receiver and TJD CarPiHAT wiring, configuration, and
-bring-up steps, see the
-[Haltech CAN wiring and setup guide](https://github.com/DrSkunk/livi-os-buildroot/blob/main/docs/HALTECH-CAN.md).
-
-### Pushing telemetry
-
-LIVI's core binary pushes test data into a running LIVI. On macOS it sits in
-`LIVI.app/Contents/Resources/core/livi-core`, on Linux the AppImage hands it over:
-`./LIVI-<version>.AppImage telemetry set gear=R`. Every field and where it goes is listed in
-`native/crates/livi-core-proto/src/telemetry.rs`.
-
-```bash
-# Plausible values for every field at once
-livi-core telemetry demo
-
-# Single fields, a dot nests into a block
-livi-core telemetry set fuelPct=4 rangeKm=38
-livi-core telemetry set gps.lat=53.5912 gps.lng=10.015
-livi-core telemetry set speedKph=90 rpm=2500 --every-ms 1000
-
-# Light main screen, dark CarPlay cluster
-livi-core telemetry set nightMode=false clusterUiNightMode=true clusterMapNightMode=true
-
-# Dark UI, light map
-livi-core telemetry set nightMode=true mainMapNightMode=false
-
-# LIVI's own UI
-livi-core telemetry set darkMode=false nightMode=true
-
-# A warning in the CarPlay cluster, it stays until Enter closes it
-livi-core telemetry set notification.title=Frost notification.text="Icy roads" notification.symbol=snowflake notification.open=true
-
-# Own picture from ~/.config/LIVI/carplay-images/example.png, from the next CarPlay start
-livi-core telemetry set notification.title=LIVI notification.symbol=example notification.open=true
-
-# Another LIVI, or without livi-core at hand
-livi-core telemetry set gear=R --to livi.local:4000
-curl -d '{"gear":"R"}' http://livi.local:4000/telemetry
-```
+Configure under Settings → Audio → EQ.
 
 <p align="center">
-  <img src="docs/media/dash.png" alt="Telemetry Dashboard" width="70%" />
+  <img src="docs/media/eq.png" alt="EQ settings" width="42%" align="top" />
+  &emsp;
+  <img src="docs/media/eq_filters.png" alt="EQ filters" width="42%" align="top" />
+</p>
+
+## Dashboard
+
+The Dashboard is LIVI's own instrument cluster: speed, rpm, gear, range, warning lights, turn-by-turn and ETA, over the navigation map or on its own. Switch layouts with a swipe, the page dots or the Cluster Layout key. The values come from the car as [VSS signals](API.md).
+
+The dashboard is a WIP. The API takes every VSS signal, the UI shows a subset. Widgets and layouts will be extended over time.
+
+### Haltech CAN and OBD-II
+
+Under **Settings → Car → CAN Telemetry**, enable CAN telemetry and select **Haltech V2** or
+**Haltech OBD-II**. Haltech V2 listens on `can0` at 1 Mbit/s and clears each reading after
+1.5 seconds without an update. The OBD-II backend requires the LIVI OS helper and confirmed
+bus settings. Both publish VSS signals. See the [LIVI OS contract](docs/LIVI-OS.md#haltech-can-capture)
+and the [Haltech wiring and setup guide](https://github.com/DrSkunk/livi-os-buildroot/blob/main/docs/HALTECH-CAN.md).
+
+### Publishing signals
+
+The old `livi-core telemetry` commands and telemetry socket are no longer provided. Replace
+commands such as `telemetry set speedKph=42` with `api publish Speed=42`.
+
+LIVI's core binary talks to a running LIVI over its [VISS](API.md) API. `publish` feeds values
+as the car does, `set` changes an actuator as an app does, `get` reads. On macOS the binary sits in
+`LIVI.app/Contents/Resources/core/livi-core`, on Linux the AppImage hands it over:
+`./LIVI-<version>.AppImage api publish Powertrain.Transmission.SelectedGear=-1`. Every signal is
+listed in [API.md](API.md), the leading `Vehicle.` may be left out.
+
+```bash
+# Plausible values for common signals at once
+livi-core api demo
+```
+
+Examples for reading, setting actuators and access from other devices are covered in [API.md](API.md).
+
+<p align="center">
+  <img src="docs/media/dash.png" alt="Dashboard" width="70%" />
 </p>
 
 ## Climate
 
-LIVI describes the car's climate to CarPlay, and the phone draws the controls itself: both front
-seat temperatures in the dock, the full panel on a tap, and the Climate app.
+LIVI describes the car's climate to CarPlay.
 
-Every control works both ways. A change on the phone lands in the telemetry, a value pushed into
-the telemetry reaches the phone. Like a car, synced zones let the passenger side follow the
-driver, a manual fan level ends AUTO, and MAX A/C hands the previous settings back when it ends.
-The last state is kept in `state/climate.json` and restored on start.
+Every control works both ways. A change on the phone is published as VSS signals, a published
+signal reaches the phone. The last state is kept in `state/climate.json` and restored on start.
 
 Covered: on/off, AUTO, A/C, MAX A/C, MAX defrost, recirculation, synced zones, temperature per
 seat, fan level and fan AUTO, vents, front and rear window heating, and two-step seat heating.
 
 ```bash
-livi-core telemetry set climate.driverTargetC=22 climate.fanLevel=3
-livi-core telemetry set climate.driverSeatHeating=2
+# Driver at 22 °C, fan level 3 of 7 (43 %)
+livi-core api publish Cabin.HVAC.Station.Row1.Driver.Temperature=22 Cabin.HVAC.Station.Row1.Driver.FanSpeed=43
+
+# Driver seat heating on the second step (100 %)
+livi-core api publish Cabin.Seat.Row1.DriverSide.HeatingCooling=100
 ```
 
 <p align="center">
@@ -325,8 +267,8 @@ livi-core telemetry set climate.driverSeatHeating=2
 
 ## GPS
 
-LIVI reads a GNSS receiver on a serial port. The fix is published into the telemetry
-store, from where the existing adapters carry it to CarPlay and Android Auto.
+LIVI reads a GNSS receiver on a serial port. The fix is published as
+`Vehicle.CurrentLocation` signals, from where the existing adapters carry it to CarPlay and Android Auto.
 
 Any receiver speaking **NMEA-0183** works. On **u-blox** modules LIVI additionally polls
 UBX for the module identity and the RF front end. Development and testing were done with
@@ -346,11 +288,10 @@ Prefer a stable `/dev/serial/by-id/` path where available. No u-blox-specific
 configuration is required if the receiver already emits NMEA RMC sentences.
 
 Enable **Use GPS for vehicle speed** in the same page to drive the Dashboard and
-Android Auto vehicle-speed telemetry from GPS. This is useful when a Haltech ECU
-has no speed sensor but still broadcasts zero speed. Haltech RPM and other
-telemetry continue working; ECU/external `speedKph` updates are ignored while
-GPS speed is selected. Turning the option off restores the latest vehicle-speed
-reading.
+vehicle-speed signals from GPS. This is useful when a Haltech ECU has no speed sensor
+but still broadcasts zero speed. Haltech RPM and other signals continue working;
+ECU and external `Vehicle.Speed` updates are held while GPS speed is selected.
+Turning the option off restores the latest vehicle-speed reading.
 
 GPS speed requires GPS reception to be enabled and a valid speed reading. The
 gauge clears on receiver disconnect, disabling GPS, or after three seconds
@@ -378,7 +319,7 @@ DAB+ and FM radio via USB RTL-SDR (RTL2832U with R820T2).
 - station order and hidden stations in Settings → DAB+ / FM
 
 <p align="center">
-  <img src="docs/media/dabplus.png" alt="Telemetry Dashboard" width="70%" />
+  <img src="docs/media/dabplus.png" alt="DAB+" width="70%" />
 </p>
 
 ## RetroArch games
@@ -523,8 +464,17 @@ After this, the app will launch normally and future updates will work without ad
 Install `LIVI-*-android-arm64.apk` on Android 10 or newer.
 
 - Wired and wireless CarPlay and Android Auto, wireless over the device's own Bluetooth and Wi-Fi or over a LIVI Link
-- LIVI asks once for a local VPN, it uses it to reach the iPhone and the LIVI Link over USB. Android runs one VPN at a time, so turn other VPNs off
-- The LIVI Link's web page is at http://10.10.10.1, Android does not resolve `livi-link.local` over a VPN
+- The LIVI Link's web page is at http://livi-link.local from a client on Wi-Fi
+
+## iOS (arm64)
+
+LIVI also runs on iOS and iPadOS. The releases carry an unsigned `ipa`, which Apple does not let onto a device as it is. Sign it with your own Apple developer account on a Mac with Xcode:
+
+```bash
+scripts/ios/sign.sh LIVI-<version>-ios-arm64.ipa "<signing identity>" <profile.mobileprovision> [bundle id]
+```
+
+The bundle id is taken from the profile, a wildcard profile needs it passed. Install the signed `ipa` with Xcode or `xcrun devicectl device install app`. To build the app yourself, use `cargo xtask package-ios`.
 
 ## Build Environment
 
@@ -543,7 +493,7 @@ Make sure the following packages and tools are installed on your system before b
 - **pkg-config**, **cmake** (AWS-LC build), **libwayland-dev** + **libxkbcommon-dev** (Linux only: the embedded Wayland compositor links both)
 - **libfontconfig1-dev** (Linux only: the UI looks up fonts through fontconfig)
 - **libudev-dev**, **libinput-dev**, **libseat-dev**, **libgbm-dev** (Linux only: the compositor drives the display directly)
-- runtime packages for native CarPlay and wireless Android Auto: **bluez**, **libspa-0.2-bluetooth**, **hostapd**, **dnsmasq-base**, **iw**, **rfkill**, **avahi-daemon**, **avahi-utils**, **pulseaudio-utils**
+- runtime packages for native CarPlay and wireless Android Auto: **bluez**, **libspa-0.2-bluetooth**, **hostapd**, **nftables**, **iw**, **rfkill**, **avahi-daemon**, **avahi-utils**, **pulseaudio-utils**
 
 On Debian/Ubuntu/Raspberry Pi OS, install everything with:
 
@@ -554,7 +504,7 @@ sudo apt-get install -y git build-essential \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   libwayland-dev libxkbcommon-dev libfontconfig1-dev \
   libudev-dev libinput-dev libseat-dev libgbm-dev \
-  fuse3 bluez libspa-0.2-bluetooth hostapd dnsmasq-base iw rfkill avahi-daemon avahi-utils \
+  fuse3 bluez libspa-0.2-bluetooth hostapd nftables iw rfkill avahi-daemon avahi-utils \
   pulseaudio-utils
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ```
@@ -571,7 +521,7 @@ sudo dnf install -y git gcc gcc-c++ make \
   wayland-devel libxkbcommon-devel fontconfig-devel \
   libinput-devel libseat-devel mesa-libgbm-devel \
   fuse3 fuse3-libs \
-  bluez hostapd dnsmasq iw avahi avahi-tools pulseaudio-utils
+  bluez hostapd nftables iw avahi avahi-tools pulseaudio-utils
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ```
 

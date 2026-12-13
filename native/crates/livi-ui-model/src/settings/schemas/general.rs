@@ -3,9 +3,10 @@
 // Additional terms: see NOTICE
 
 use super::video;
+use crate::settings::custom;
 use crate::settings::node::{
-    Choice, Condition, CustomPage, Label, Node, OnPick, OptionSource, OptionValue, Radio, Screen,
-    Shown, choice, number_choice,
+    Choice, ClockPart, Condition, CustomPage, Label, Node, OnPick, OptionSource, OptionValue,
+    Radio, Screen, Shown, choice, number_choice,
 };
 
 const MIN_HEIGHT: f64 = 200.0;
@@ -19,7 +20,7 @@ const WIFI_PASSWORD_MAX: usize = 63;
 
 const PAGES: [(&str, &str, &str); 9] = [
     ("/", "Home", "settings.startPageHome"),
-    ("/telemetry", "Telemetry", "settings.startPageTelemetry"),
+    ("/dashboard", "Dashboard", "settings.startPageDashboard"),
     ("/media", "Media", "settings.startPageMedia"),
     ("/clock", "Clock", "settings.startPageClock"),
     ("/camera", "Camera", "settings.startPageCamera"),
@@ -63,7 +64,7 @@ fn touch_page(screen: Screen) -> Node {
         )],
     )
     .icon("touch")
-    .disabled(Condition::DisplaysNotSettable)
+    .hidden(Condition::DisplaysNotSettable)
 }
 
 fn display_rows(screen: Screen) -> Vec<Node> {
@@ -93,7 +94,7 @@ fn display_rows(screen: Screen) -> Vec<Node> {
         .icon("displayConnector")
         .display_value()
         .options_from(OptionSource::Connectors)
-        .read_only(Condition::DisplaysNotSettable)
+        .hidden(Condition::DisplaysNotSettable)
         .page(Label::new("settings.displayConnector", "Connector")),
         Node::select(
             Label::new("settings.displayMode", "Display Mode"),
@@ -103,7 +104,7 @@ fn display_rows(screen: Screen) -> Vec<Node> {
         .icon("displayMode")
         .display_value()
         .options_from(OptionSource::DisplayModes(screen))
-        .read_only(Condition::DisplaysNotSettable)
+        .hidden(Condition::DisplaysNotSettable)
         .page(Label::new("settings.displayMode", "Display Mode")),
         Node::select(
             Label::new("settings.cameraRotation", "Rotation"),
@@ -112,7 +113,7 @@ fn display_rows(screen: Screen) -> Vec<Node> {
         )
         .icon("displayRotation")
         .display_value()
-        .read_only(Condition::DisplaysNotSettable)
+        .hidden(Condition::DisplaysNotSettable)
         .page(Label::new("settings.cameraRotation", "Rotation")),
     ]
 }
@@ -128,7 +129,7 @@ fn screen_size(
 ) -> Node {
     Node::number(Label::new(key, text), path)
         .icon(icon)
-        .disabled(Condition::DisplaysSettable)
+        .hidden(Condition::DisplaysSettable)
         .range(Some(min), Some(max), Some(1.0))
         .display_value()
         .page(Label::new(key, title))
@@ -160,7 +161,7 @@ fn window_size_page(width: Node, height: Node) -> Node {
         vec![width, height],
     )
     .icon("windowSize")
-    .disabled(Condition::DisplaysSettable)
+    .hidden(Condition::DisplaysSettable)
 }
 
 fn view_area_page(screen: Screen) -> Node {
@@ -212,6 +213,71 @@ fn binding(key: &'static str, text: &'static str, binding: &'static str) -> Node
     Node::key_binding(Label::new(key, text), "bindings", binding)
 }
 
+fn shared(path: &'static str) -> Node {
+    Node::checkbox(
+        Label::new("settings.internetShared", "Share Internet"),
+        path,
+    )
+    .icon("internetShared")
+}
+
+fn wifi_client() -> Node {
+    Node::route(
+        "client",
+        Label::new("settings.wifi", "Wi-Fi"),
+        vec![
+            Node::checkbox(
+                Label::new("settings.wifiClientEnabled", "Enabled"),
+                "wifiClientEnabled",
+            )
+            .icon("wifiClientEnabled"),
+            Node::select(
+                Label::new("settings.wifiInterface", "Wi-Fi Interface"),
+                "wifiClientInterface",
+                vec![],
+            )
+            .icon("wifiClientInterface")
+            .display_value()
+            .options_from(OptionSource::WifiClientInterfaces)
+            .page(Label::new("settings.wifiInterface", "Wi-Fi Interface")),
+            shared("wifiClientShared"),
+            Node::route(
+                "networks",
+                Label::new("settings.wifiNetworks", "Networks"),
+                vec![
+                    Node::custom(
+                        Label::new("settings.wifiNetworks", "Networks"),
+                        "wifiNetworks",
+                        CustomPage::WifiNetworks,
+                    ),
+                    Node::text(
+                        Label::new("settings.wifiPassword", "Wi-Fi Password"),
+                        custom::wifi::PASSWORD,
+                    )
+                    .length(Some(WIFI_PASSWORD_MIN), Some(64))
+                    .hidden(Condition::Never)
+                    .page(Label::new("settings.wifiPassword", "Wi-Fi Password")),
+                ],
+            )
+            .icon("wifiNetworks"),
+            Node::route(
+                "info",
+                Label::new("settings.wifiInfo", "Info"),
+                vec![Node::custom(
+                    Label::new("settings.wifiInfo", "Info"),
+                    "wifiClientInfo",
+                    CustomPage::WifiClientInfo,
+                )],
+            )
+            .icon("wifiInfo"),
+        ],
+    )
+    .icon("wifiClient")
+    .at_path(custom::wifi::LINK)
+    .display_value()
+    .hidden(Condition::NotLinux)
+}
+
 fn connections() -> Node {
     Node::route(
         "connections",
@@ -227,82 +293,138 @@ fn connections() -> Node {
                 .page(Label::new("settings.uiName", "UI Name")),
             Node::route(
                 "wifi",
-                Label::new("settings.wifi", "Wi-Fi"),
+                Label::new("settings.network", "Network"),
                 vec![
-                    Node::select(
-                        Label::new("settings.wifiFrequency", "Wi-Fi Frequency"),
-                        "wifiType",
-                        vec![],
-                    )
-                    .icon("wifiFrequency")
-                    .display_value()
-                    .options_from(OptionSource::WifiBands)
-                    .page(Label::new("settings.wifiFrequency", "Wi-Fi Frequency")),
-                    Node::text(
-                        Label::new("settings.wifiPassword", "Wi-Fi Password"),
-                        "wifiPassword",
-                    )
-                    .icon("wifiPassword")
-                    .length(Some(WIFI_PASSWORD_MIN), Some(WIFI_PASSWORD_MAX))
-                    .display_value()
-                    .page(Label::new("settings.wifiPassword", "Wi-Fi Password")),
-                    Node::select(
-                        Label::new("settings.wifiChannel", "Wi-Fi Channel"),
-                        "wifiChannel",
-                        vec![],
-                    )
-                    .icon("wifiChannel")
-                    .display_value()
-                    .options_from(OptionSource::WifiChannels)
-                    .page(Label::new("settings.wifiChannel", "Wi-Fi Channel")),
-                    Node::select(
-                        Label::new("settings.wifiChannelWidth", "Wi-Fi Channel Width"),
-                        "wifiChannelWidth",
+                    Node::route(
+                        "ap",
+                        Label::new("settings.wifiAp", "Access Point"),
                         vec![
-                            number_choice("20 MHz", 20.0),
-                            number_choice("40 MHz", 40.0),
-                            number_choice("80 MHz", 80.0),
+                            Node::checkbox(
+                                Label::new("settings.wifiApEnabled", "Enabled"),
+                                "wifiApEnabled",
+                            )
+                            .icon("wifiApEnabled")
+                            .hidden(Condition::Matches(&[(
+                                "wifiInterface",
+                                &[crate::settings::sources::DONGLE_LINK],
+                            )])),
+                            Node::select(
+                                Label::new("settings.wifiFrequency", "Wi-Fi Frequency"),
+                                "wifiType",
+                                vec![],
+                            )
+                            .icon("wifiFrequency")
+                            .display_value()
+                            .options_from(OptionSource::WifiBands)
+                            .page(Label::new("settings.wifiFrequency", "Wi-Fi Frequency")),
+                            Node::text(
+                                Label::new("settings.wifiPassword", "Wi-Fi Password"),
+                                "wifiPassword",
+                            )
+                            .icon("wifiPassword")
+                            .length(Some(WIFI_PASSWORD_MIN), Some(WIFI_PASSWORD_MAX))
+                            .display_value()
+                            .page(Label::new("settings.wifiPassword", "Wi-Fi Password")),
+                            Node::select(
+                                Label::new("settings.wifiChannel", "Wi-Fi Channel"),
+                                "wifiChannel",
+                                vec![],
+                            )
+                            .icon("wifiChannel")
+                            .display_value()
+                            .options_from(OptionSource::WifiChannels)
+                            .page(Label::new("settings.wifiChannel", "Wi-Fi Channel")),
+                            Node::select(
+                                Label::new("settings.wifiChannelWidth", "Wi-Fi Channel Width"),
+                                "wifiChannelWidth",
+                                vec![
+                                    number_choice("20 MHz", 20.0),
+                                    number_choice("40 MHz", 40.0),
+                                    number_choice("80 MHz", 80.0),
+                                ],
+                            )
+                            .icon("wifiChannel")
+                            .display_value()
+                            .page(Label::new(
+                                "settings.wifiChannelWidth",
+                                "Wi-Fi Channel Width",
+                            )),
+                            Node::select(
+                                Label::new("settings.wifiCountry", "Wi-Fi Country"),
+                                "country",
+                                vec![],
+                            )
+                            .icon("wifiCountry")
+                            .display_value()
+                            .options_from(OptionSource::WifiCountries)
+                            .page(Label::new("settings.wifiCountry", "Wi-Fi Country")),
+                            Node::select(
+                                Label::new("settings.wifiInterface", "Wi-Fi Interface"),
+                                "wifiInterface",
+                                vec![],
+                            )
+                            .icon("wifiInterface")
+                            .display_value()
+                            .options_from(OptionSource::WifiInterfaces)
+                            .on_pick(OnPick::SwitchDongleOn(Radio::Wifi))
+                            .page(Label::new("settings.wifiInterface", "Wi-Fi Interface")),
+                            Node::checkbox(
+                                Label::new(
+                                    "settings.wifiDedicatedInterface",
+                                    "Dedicated Interface",
+                                ),
+                                "wifiDedicatedInterface",
+                            )
+                            .icon("dedicatedInterface")
+                            .hidden(Condition::NotLinux),
+                            Node::route(
+                                "info",
+                                Label::new("settings.wifiInfo", "Info"),
+                                vec![
+                                    Node::custom(
+                                        Label::new("settings.wifiLinkSpeed", "Link Speed"),
+                                        "wifiInterface",
+                                        CustomPage::WifiLinkInfo,
+                                    ),
+                                    Node::custom(
+                                        Label::new("settings.wifiPeers", "Connected devices"),
+                                        "wifiInterface",
+                                        CustomPage::WifiApPeers,
+                                    )
+                                    .hidden(
+                                        Condition::Matches(&[(
+                                            "wifiInterface",
+                                            &[crate::settings::sources::DONGLE_LINK],
+                                        )]),
+                                    ),
+                                ],
+                            )
+                            .icon("wifiInfo"),
                         ],
                     )
-                    .icon("wifiChannel")
-                    .display_value()
-                    .page(Label::new(
-                        "settings.wifiChannelWidth",
-                        "Wi-Fi Channel Width",
-                    )),
-                    Node::select(
-                        Label::new("settings.wifiCountry", "Wi-Fi Country"),
-                        "country",
-                        vec![],
+                    .icon("wifiAp")
+                    .at_path(custom::wifi::AP_NAME)
+                    .display_value(),
+                    wifi_client(),
+                    Node::route(
+                        "ethernet",
+                        Label::new("settings.ethernet", "Ethernet"),
+                        vec![
+                            shared("ethernetShared"),
+                            Node::custom(
+                                Label::new("settings.ethernet", "Ethernet"),
+                                "ethernet",
+                                CustomPage::Ethernet,
+                            ),
+                        ],
                     )
-                    .icon("wifiCountry")
+                    .icon("ethernet")
+                    .at_path(custom::wifi::ETHERNET_LINK)
                     .display_value()
-                    .options_from(OptionSource::WifiCountries)
-                    .page(Label::new("settings.wifiCountry", "Wi-Fi Country")),
-                    Node::select(
-                        Label::new("settings.wifiInterface", "Wi-Fi Interface"),
-                        "wifiInterface",
-                        vec![],
-                    )
-                    .icon("wifiInterface")
-                    .display_value()
-                    .options_from(OptionSource::WifiInterfaces)
-                    .on_pick(OnPick::SwitchDongleOn(Radio::Wifi))
-                    .page(Label::new("settings.wifiInterface", "Wi-Fi Interface")),
-                    Node::checkbox(
-                        Label::new("settings.wifiDedicatedInterface", "Dedicated Interface"),
-                        "wifiDedicatedInterface",
-                    )
-                    .icon("dedicatedInterface")
-                    .disabled(Condition::NotLinux),
-                    Node::custom(
-                        Label::new("settings.wifiLinkSpeed", "Link Speed"),
-                        "wifiInterface",
-                        CustomPage::WifiLinkInfo,
-                    ),
+                    .hidden(Condition::NotLinux),
                 ],
             )
-            .icon("wifi"),
+            .icon("network"),
             Node::select(
                 Label::new("settings.btAdapter", "Bluetooth Interface"),
                 "btAdapter",
@@ -313,6 +435,11 @@ fn connections() -> Node {
             .options_from(OptionSource::BtAdapters)
             .on_pick(OnPick::SwitchDongleOn(Radio::Bt))
             .page(Label::new("settings.btAdapter", "Bluetooth Interface")),
+            Node::checkbox(
+                Label::new("settings.pairingEnabled", "Allow Pairing"),
+                "pairingEnabled",
+            )
+            .icon("btInterface"),
             Node::checkbox(
                 Label::new("settings.wirelessAaEnabled", "Wireless Android Auto"),
                 "wirelessAaEnabled",
@@ -542,6 +669,27 @@ fn minidsp() -> Node {
     .icon("minidsp")
 }
 
+fn media_sources() -> Node {
+    Node::route(
+        "sources",
+        Label::new("settings.mediaSources", "Sources"),
+        vec![
+            Node::checkbox(Label::new("media.phoneSource", "Phone"), "sourcePhone")
+                .icon("wirelessCp"),
+            Node::checkbox(Label::new("media.dabSource", "DAB+"), "sourceDab").icon("dab"),
+            Node::checkbox(Label::new("media.fmSource", "FM"), "sourceFm").icon("dab"),
+            Node::checkbox(Label::new("media.lineSource", "AUX"), "lineIn")
+                .icon("audioInput")
+                .hidden(Condition::Matches(&[("lineInDevice", &[""])])),
+            Node::checkbox(Label::new("media.cdSource", "CD"), "sourceCd").icon("sourceCd"),
+            Node::checkbox(Label::new("media.usbSource", "USB"), "sourceUsb").icon("sourceUsb"),
+            Node::checkbox(Label::new("media.localMedia", "Local"), "sourceLocal")
+                .icon("sourceLocal"),
+        ],
+    )
+    .icon("mediaSources")
+}
+
 fn tab_settings() -> Node {
     Node::route(
         "tabSettings",
@@ -621,7 +769,11 @@ fn tab_settings() -> Node {
             Node::route(
                 "media",
                 Label::new("settings.media", "Media"),
-                screens("media.main", "media.cluster", "media.aux"),
+                [
+                    vec![media_sources()],
+                    screens("media.main", "media.cluster", "media.aux"),
+                ]
+                .concat(),
             )
             .icon("media"),
             Node::route(
@@ -687,6 +839,8 @@ fn key_bindings() -> Node {
             binding("settings.cycleSession", "Cycle Session", "cycleSession"),
             binding("settings.clusterLayout", "Cluster Layout", "clusterLayout"),
             binding("settings.clusterView", "Cluster View", "clusterContent"),
+            binding("settings.zoomIn", "Map Zoom In", "zoomIn"),
+            binding("settings.zoomOut", "Map Zoom Out", "zoomOut"),
             binding("settings.playPause", "Play/Pause", "playPause"),
             binding("settings.play", "Play", "play"),
             binding("settings.pause", "Pause", "pause"),
@@ -731,12 +885,6 @@ fn mfi() -> Node {
         "mfi",
         Label::new("settings.mfi", "MFi"),
         vec![
-            Node::number(Label::new("settings.i2cBus", "I2C Bus"), "carPlayMfiI2cBus")
-                .icon("i2cBus")
-                .range(Some(0.0), Some(20.0), Some(1.0))
-                .default_number(2.0)
-                .display_value()
-                .page(Label::new("settings.i2cBus", "I2C Bus")),
             Node::number(
                 Label::new("settings.mfiPowerGpio", "Power Pin"),
                 "carPlayMfiPowerGpio",
@@ -746,6 +894,7 @@ fn mfi() -> Node {
             .default_number(-1.0)
             .display_value()
             .shown(Shown::DashIfNegative)
+            .hidden(Condition::MfiOnBoard)
             .page(Label::new("settings.mfiPowerGpio", "Power Pin")),
             Node::route(
                 "mfi-certificate",
@@ -787,6 +936,9 @@ fn gps() -> Node {
                     number_choice("38400", 38400.0),
                     number_choice("57600", 57600.0),
                     number_choice("115200", 115200.0),
+                    number_choice("230400", 230400.0),
+                    number_choice("460800", 460800.0),
+                    number_choice("921600", 921600.0),
                 ],
             )
             .icon("gpsBaudRate")
@@ -815,41 +967,6 @@ fn gps() -> Node {
     )
     .icon("gps")
 }
-
-const LANGUAGES: [(&str, &str, &str); 32] = [
-    ("cs", "Čeština", "Czech"),
-    ("da", "Dansk", "Danish"),
-    ("de", "Deutsch", "German"),
-    ("et", "Eesti", "Estonian"),
-    ("en", "English", "English"),
-    ("es", "Español", "Spanish"),
-    ("fr", "Français", "French"),
-    ("ga", "Gaeilge", "Irish"),
-    ("hr", "Hrvatski", "Croatian"),
-    ("it", "Italiano", "Italian"),
-    ("lv", "Latviešu", "Latvian"),
-    ("lt", "Lietuvių", "Lithuanian"),
-    ("hu", "Magyar", "Hungarian"),
-    ("mt", "Malti", "Maltese"),
-    ("nl", "Nederlands", "Dutch"),
-    ("pl", "Polski", "Polish"),
-    ("pt", "Português", "Portuguese"),
-    ("ro", "Română", "Romanian"),
-    ("sk", "Slovenčina", "Slovak"),
-    ("sl", "Slovenščina", "Slovenian"),
-    ("fi", "Suomi", "Finnish"),
-    ("sv", "Svenska", "Swedish"),
-    ("el", "Ελληνικά", "Greek"),
-    ("bg", "Български", "Bulgarian"),
-    ("uk", "Українська", "Ukrainian"),
-    ("he", "עברית", "Hebrew"),
-    ("ar", "العربية", "Arabic"),
-    ("hi", "हिन्दी", "Hindi"),
-    ("th", "ไทย", "Thai"),
-    ("ja", "日本語", "Japanese"),
-    ("zh", "简体中文", "Chinese"),
-    ("ko", "한국어", "Korean"),
-];
 
 fn game_path(key: &'static str, text: &'static str, path: &'static str) -> Node {
     Node::text(Label::new(key, text), path)
@@ -934,41 +1051,53 @@ pub fn schema() -> Node {
             Node::number(Label::new("settings.uiZoom", "UI Zoom"), "uiZoomPercent")
                 .icon("uiZoom")
                 .display_value()
-                .range(Some(50.0), Some(200.0), Some(10.0))
+                .range(Some(50.0), Some(300.0), Some(10.0))
                 .shown(Shown::Suffix("%"))
                 .page(Label::new("settings.uiZoom", "UI Zoom")),
             Node::select(
                 Label::new("settings.language", "Language"),
                 "language",
-                LANGUAGES
+                crate::i18n::LOCALES
                     .iter()
-                    .filter(|(code, _, _)| crate::i18n::translated(code))
-                    .map(|&(code, name, english)| {
-                        let label = Label::native(name, crate::i18n::script(code), english);
-                        choice(label, OptionValue::Text(code))
+                    .map(|l| {
+                        let label = Label::native(l.name, l.script, l.english);
+                        choice(label, OptionValue::Text(l.code))
                     })
                     .collect(),
             )
             .icon("language")
             .display_value()
             .page(Label::new("settings.language", "Language")),
+            Node::route(
+                "dateTime",
+                Label::new("settings.dateTime", "Date & Time"),
+                vec![
+                    Node::clock(Label::new("settings.date", "Date"), "date", ClockPart::Date)
+                        .display_value(),
+                    Node::clock(Label::new("settings.time", "Time"), "time", ClockPart::Time)
+                        .display_value(),
+                ],
+            )
+            .icon("dateTime")
+            .hidden(Condition::NotLinux),
             mfi(),
             crate::settings::schemas::dab::schema(),
             crate::settings::schemas::dab::fm_schema(),
+            Node::route(
+                "cd",
+                Label::new("media.cdSource", "CD"),
+                vec![
+                    Node::checkbox(
+                        Label::new("media.cdOnline", "Look up CD info online"),
+                        "cdOnline",
+                    )
+                    .icon("wifi"),
+                ],
+            )
+            .icon("sourceCd")
+            .hidden(Condition::NotLinux),
             gps(),
         ],
     )
     .icon("general")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_language_list_matches_the_locales() {
-        let listed = LANGUAGES.map(|(code, _, _)| code);
-        let locales = crate::i18n::LOCALES.map(|(code, _, _)| code);
-        assert_eq!(listed, locales);
-    }
 }

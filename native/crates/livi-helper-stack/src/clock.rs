@@ -2,16 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CLAIM_FILE: &str = "/tmp/livi-gps-clock";
 const PHONE_CLAIM_FILE: &str = "/tmp/livi-phone-clock";
 const CLAIM_MAX_AGE_S: u64 = 120;
 const STEP_THRESHOLD_S: i64 = 2;
 
 fn gps_owns_clock() -> bool {
-    let Ok(meta) = std::fs::metadata(CLAIM_FILE) else {
+    let Ok(meta) = std::fs::metadata(livi_base::run::GPS_CLOCK) else {
         return false;
     };
     let Ok(modified) = meta.modified() else {
@@ -50,21 +48,10 @@ pub fn step_to(secs: i64) {
         phone_confirmed(secs);
         return;
     }
-    match Command::new(livi_base::sys::tool("date"))
-        .args(["-u", "-s", &format!("@{secs}")])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let _ = Command::new(livi_base::sys::tool("fake-hwclock"))
-                .arg("save")
-                .output();
-            println!("[cp] device time: system clock stepped by {offset}s");
-            phone_confirmed(secs);
-        }
-        Ok(out) => eprintln!(
-            "[cp] device time: setting the clock failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => eprintln!("[cp] device time: setting the clock failed: {e}"),
+    if let Err(e) = livi_base::time::set_clock(secs) {
+        eprintln!("[cp] device time: setting the clock failed: {e}");
+        return;
     }
+    println!("[cp] device time: system clock stepped by {offset}s");
+    phone_confirmed(secs);
 }

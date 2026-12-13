@@ -18,16 +18,119 @@ mod pactl;
 
 #[cfg(target_os = "macos")]
 use coreaudio as output;
+#[cfg(target_os = "macos")]
+pub use coreaudio::{default_output_uid, watch_default};
+
+#[cfg(not(target_os = "macos"))]
+pub struct DefaultWatch;
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_default(_tx: mpsc::UnboundedSender<()>) -> DefaultWatch {
+    DefaultWatch
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn default_output_uid() -> Option<String> {
+    None
+}
+
 #[cfg(target_os = "linux")]
-use pactl as output;
+mod output {
+    use tokio::sync::mpsc;
+
+    use super::{Fault, OutputEvent, pactl};
+    #[cfg(feature = "uart-module")]
+    use crate::uart_module;
+
+    pub enum Watch {
+        #[cfg(feature = "uart-module")]
+        Module(#[allow(dead_code)] uart_module::Watch),
+        Pactl(#[allow(dead_code)] pactl::Watch),
+    }
+
+    #[cfg(feature = "uart-module")]
+    fn module() -> bool {
+        livi_core_proto::helper::uart_module().is_some()
+    }
+
+    pub async fn get(device: &str) -> Result<f64, Fault> {
+        #[cfg(feature = "uart-module")]
+        if module() {
+            return uart_module::get(device).await;
+        }
+        pactl::get(device).await
+    }
+
+    pub async fn set(device: &str, level: f64) -> Result<(), Fault> {
+        #[cfg(feature = "uart-module")]
+        if module() {
+            return uart_module::set(device, level).await;
+        }
+        pactl::set(device, level).await
+    }
+
+    pub fn watch(tx: mpsc::UnboundedSender<OutputEvent>) -> Watch {
+        #[cfg(feature = "uart-module")]
+        if module() {
+            return Watch::Module(uart_module::watch(tx));
+        }
+        Watch::Pactl(pactl::watch(tx))
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod output {
+    use tokio::sync::mpsc;
+
+    use super::{Fault, OutputEvent, SAME};
+
+    pub struct Watch(tokio::task::JoinHandle<()>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    pub async fn get(_device: &str) -> Result<f64, Fault> {
+        crate::audio::device_volume::get().ok_or(Fault::Missing)
+    }
+
+    pub async fn set(_device: &str, level: f64) -> Result<(), Fault> {
+        crate::audio::device_volume::set(level);
+        Ok(())
+    }
+
+    pub fn watch(tx: mpsc::UnboundedSender<OutputEvent>) -> Watch {
+        Watch(tokio::spawn(async move {
+            let mut last: Option<f64> = None;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+            loop {
+                tick.tick().await;
+                if let Some(v) = crate::audio::device_volume::get()
+                    && last.is_none_or(|l| (v - l).abs() >= SAME)
+                {
+                    last = Some(v);
+                    if tx.send(OutputEvent::Changed).is_err() {
+                        break;
+                    }
+                }
+            }
+        }))
+    }
+}
 
 const ECHO_WINDOW: Duration = Duration::from_millis(400);
+const STABLE: Duration = Duration::from_millis(1500);
 const READ_DEBOUNCE: Duration = Duration::from_millis(120);
 const SAME: f64 = 0.005;
 
 pub enum Fault {
     Missing,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     Other(String),
+    #[cfg_attr(not(feature = "uart-module"), allow(dead_code))]
+    Unset,
 }
 
 impl std::fmt::Display for Fault {
@@ -35,6 +138,7 @@ impl std::fmt::Display for Fault {
         match self {
             Fault::Missing => f.write_str("not there"),
             Fault::Other(e) => f.write_str(e),
+            Fault::Unset => f.write_str("no level set yet"),
         }
     }
 }
@@ -42,6 +146,7 @@ impl std::fmt::Display for Fault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputEvent {
     Changed,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     New,
 }
 
@@ -63,18 +168,18 @@ impl Mixer {
         }
     }
 
-    async fn get(&mut self, device: Option<&str>) -> Option<f64> {
+    async fn get(&mut self, device: Option<&str>) -> Result<f64, Fault> {
         let device = configured(device);
         match output::get(device).await {
             Ok(level) => {
                 self.missing = None;
-                Some(level)
+                Ok(level)
             }
             Err(Fault::Missing) if !device.is_empty() => {
                 self.fall_back(device);
-                output::get("").await.ok()
+                output::get("").await
             }
-            Err(_) => None,
+            Err(e) => Err(e),
         }
     }
 
@@ -124,34 +229,55 @@ pub async fn follow(core: Arc<Core>) {
     let mut state = core.hub.watch();
     let mut mixer = Mixer::default();
     let mut following: Option<Option<String>> = None;
+    let mut starting: Option<(Option<String>, Instant)> = None;
+    let mut held = false;
     let mut applied: Option<f64> = None;
     let mut watcher: Option<output::Watch> = None;
     let (tx, mut events) = mpsc::unbounded_channel();
     let mut read_at: Option<Instant> = None;
     let mut last: Option<f64> = None;
+    let mut unreadable = false;
+    #[cfg(feature = "uart-module")]
+    let mut was_silent: Option<bool> = None;
     loop {
-        let cfg = state.borrow_and_update().config.clone();
-        if !cfg.hu_volume_link_system {
+        let (level, linked, device, muted) = {
+            let s = state.borrow_and_update();
+            let c = &s.config;
+            let device = (c.hu_volume_link_system
+                && following.as_ref() != Some(&c.audio_output_device))
+            .then(|| c.audio_output_device.clone());
+            (c.hu_volume, c.hu_volume_link_system, device, s.system.muted)
+        };
+        #[cfg(feature = "uart-module")]
+        {
+            let silent = {
+                let s = state.borrow();
+                s.system.hushed || !s.system.sounding
+            };
+            if was_silent != Some(silent) {
+                was_silent = Some(silent);
+                crate::uart_module::silence(silent);
+            }
+        }
+        let target = if muted { 0.0 } else { level };
+        if !linked {
+            starting = None;
             if following.take().is_some() {
                 watcher = None;
                 println!("[volume] the system volume goes its own way");
             }
-        } else if following.as_ref() != Some(&cfg.audio_output_device) {
-            following = Some(cfg.audio_output_device.clone());
+        } else if let Some(device) = device {
             if watcher.is_none() {
                 watcher = Some(output::watch(tx.clone()));
                 println!("[volume] watching the output for changes made outside LIVI");
             }
-            let level = mixer.get(cfg.audio_output_device.as_deref()).await;
-            if let Some(level) = level {
-                take_system_level(&core, level, "starts from the system").await;
+            if !held && starting.as_ref().is_none_or(|(d, _)| *d != device) {
+                starting = Some((device, Instant::now() + STABLE));
             }
-            applied = Some(level.unwrap_or(cfg.hu_volume));
-            last = level;
-        } else if applied.is_none_or(|a| (cfg.hu_volume - a).abs() >= SAME) {
-            applied = Some(cfg.hu_volume);
+        } else if applied.is_none_or(|a| (target - a).abs() >= SAME) {
+            applied = Some(target);
             mixer
-                .set(cfg.hu_volume, cfg.audio_output_device.as_deref())
+                .set(target, following.as_ref().and_then(|d| d.as_deref()))
                 .await;
         }
         let deadline = read_at;
@@ -161,37 +287,69 @@ pub async fn follow(core: Arc<Core>) {
                 None => std::future::pending().await,
             }
         };
+        let settled = starting.as_ref().map(|(_, at)| *at);
+        let settle = async move {
+            match settled {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             changed = state.changed() => {
                 if changed.is_err() {
                     return;
                 }
+                held = false;
             }
             Some(event) = events.recv() => match event {
-                OutputEvent::Changed => read_at = Some(Instant::now() + READ_DEBOUNCE),
+                OutputEvent::Changed => match &mut starting {
+                    Some((_, at)) => *at = Instant::now() + STABLE,
+                    None => read_at = Some(Instant::now() + READ_DEBOUNCE),
+                },
                 OutputEvent::New => {
                     let Some(device) = mixer.missing.clone() else { continue };
-                    if let Ok(level) = output::get(&device).await {
+                    if output::get(&device).await.is_ok() {
                         println!("[volume] {device} is back");
                         mixer.missing = None;
-                        applied = Some(level);
-                        last = Some(level);
-                        take_system_level(&core, level, "starts from the system").await;
+                        following = None;
                     }
                 }
             },
+            () = settle => {
+                let Some((device, _)) = starting.take() else { continue };
+                match mixer.get(device.as_deref()).await {
+                    Ok(level) if (level - target).abs() < SAME => {}
+                    Ok(_) | Err(Fault::Unset) => mixer.set(target, device.as_deref()).await,
+                    Err(_) => {
+                        held = true;
+                        if !unreadable {
+                            unreadable = true;
+                            eprintln!("[volume] the system volume cannot be read, LIVI leaves it as it is");
+                        }
+                        continue;
+                    }
+                }
+                following = Some(device);
+                applied = Some(target);
+                last = Some(target);
+                unreadable = false;
+            }
             () = debounce => {
                 read_at = None;
-                if mixer.own_echo() || watcher.is_none() {
+                if mixer.own_echo() || watcher.is_none() || following.is_none() {
                     continue;
                 }
-                let Some(level) = mixer.get(cfg.audio_output_device.as_deref()).await else {
+                let Ok(level) = mixer.get(following.as_ref().and_then(|d| d.as_deref())).await else {
                     continue;
                 };
                 if last.is_some_and(|l| (level - l).abs() < SAME) {
                     continue;
                 }
                 last = Some(level);
+                if muted {
+                    core.hub.update(|s| s.system.muted = false);
+                    continue;
+                }
                 applied = Some(level);
                 take_system_level(&core, level, "follows the system").await;
             }

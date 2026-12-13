@@ -5,14 +5,15 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use livi_core_proto::PROTOCOL;
+use livi_core_proto::apply;
+use livi_core_proto::config::Config;
 use livi_core_proto::frame::{Decoder, FrameError, encode};
-use livi_core_proto::message::{
-    Action, FromCore, MediaControl, MusicSyncCommand, OsUpdateCommand, ToCore,
-};
+use livi_core_proto::message::{Action, FromCore, MediaControl, OsUpdateCommand, ToCore};
+use livi_core_proto::state::{NowPlaying, Protocol};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
@@ -20,27 +21,58 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::audio::spectrum::Viewer;
+use crate::cd::CdAsk;
 use crate::devices::Shared;
 use crate::dongle::LinkSpeedViewer;
-use crate::files::config_file::{ConfigFile, apply_patch};
+use crate::files::config_file::ConfigFile;
 use crate::files::status_file::Activity;
 use crate::games::GamesAsk;
+use crate::gnss::clock::Pick;
 use crate::hub::{Frame, Hub};
+use crate::line::LineAsk;
+use crate::local::FilesAsk;
 use crate::minidsp::MiniDspAsk;
 use crate::network::{Join, NetworkAsk};
 use crate::projection::{UiCommand, UiSenders};
 use crate::radio::{Band, RadioAsk, Station};
 use crate::update::UpdateAsk;
 
+/// Sliders send every 100 ms, each NOR flash save takes longer and wears it.
+const SAVE_QUIET: Duration = Duration::from_millis(500);
+
+struct ConfigSaves {
+    file: ConfigFile,
+    wanted: AtomicU64,
+    on_disk: std::sync::Mutex<Config>,
+}
+
+impl ConfigSaves {
+    fn write(&self, hub: &Hub) {
+        let next = apply::saved(&hub.config(), &hub.applied_config());
+        let mut on_disk = self.on_disk.lock().unwrap_or_else(|e| e.into_inner());
+        if *on_disk == next {
+            return;
+        }
+        match self.file.save(&next) {
+            Ok(()) => *on_disk = next,
+            Err(e) => eprintln!("[core] config not saved: {e}"),
+        }
+    }
+}
+
 pub struct Core {
     pub hub: Arc<Hub>,
-    config_file: ConfigFile,
+    config_saves: Arc<ConfigSaves>,
     config_writes: Mutex<()>,
     pub quit: Arc<Notify>,
     pub restart: AtomicBool,
     pub ui_path: watch::Sender<String>,
     pub open_page: broadcast::Sender<String>,
+    pub to_car: broadcast::Sender<livi_kuksa::Wish>,
     pub relaunch: std::sync::Mutex<Option<PathBuf>>,
+    pub wifi_asks: std::sync::OnceLock<
+        tokio::sync::mpsc::UnboundedSender<crate::system::wifi_client::WifiAsk>,
+    >,
     asks: UiSenders,
     uid: u32,
     mfi_dir: PathBuf,
@@ -50,11 +82,6 @@ pub struct Core {
     os_update_asks: std::sync::Mutex<Option<mpsc::Receiver<OsUpdateCommand>>>,
     network: tokio::sync::mpsc::UnboundedSender<NetworkAsk>,
     network_asks: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<NetworkAsk>>>,
-    local_music: tokio::sync::mpsc::UnboundedSender<crate::local_music::Ask>,
-    local_music_asks:
-        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::local_music::Ask>>>,
-    music_sync: mpsc::UnboundedSender<MusicSyncCommand>,
-    music_sync_asks: std::sync::Mutex<Option<mpsc::UnboundedReceiver<MusicSyncCommand>>>,
     pub shared: Shared,
 }
 
@@ -69,17 +96,22 @@ impl Core {
         let (minidsp, minidsp_asks) = tokio::sync::mpsc::unbounded_channel();
         let (os_update, os_update_asks) = mpsc::channel(1);
         let (network, network_asks) = tokio::sync::mpsc::unbounded_channel();
-        let (local_music, local_music_asks) = tokio::sync::mpsc::unbounded_channel();
-        let (music_sync, music_sync_asks) = mpsc::unbounded_channel();
+        let on_disk = std::sync::Mutex::new(hub.config());
         Self {
             hub: Arc::new(hub),
-            config_file,
+            config_saves: Arc::new(ConfigSaves {
+                file: config_file,
+                wanted: AtomicU64::new(0),
+                on_disk,
+            }),
             config_writes: Mutex::new(()),
             quit,
             restart: AtomicBool::new(false),
             relaunch: std::sync::Mutex::new(None),
+            wifi_asks: std::sync::OnceLock::new(),
             ui_path: watch::channel(String::new()).0,
             open_page: broadcast::channel(8).0,
+            to_car: broadcast::channel(64).0,
             asks,
             uid,
             mfi_dir: PathBuf::new(),
@@ -89,34 +121,8 @@ impl Core {
             os_update_asks: std::sync::Mutex::new(Some(os_update_asks)),
             network,
             network_asks: std::sync::Mutex::new(Some(network_asks)),
-            local_music,
-            local_music_asks: std::sync::Mutex::new(Some(local_music_asks)),
-            music_sync,
-            music_sync_asks: std::sync::Mutex::new(Some(music_sync_asks)),
             shared: Shared::new(PathBuf::new()),
         }
-    }
-
-    pub fn take_local_music_asks(
-        &self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::local_music::Ask>> {
-        self.local_music_asks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    pub(crate) fn ask_local_music(&self, ask: crate::local_music::Ask) -> Result<(), String> {
-        self.local_music
-            .send(ask)
-            .map_err(|_| "local music player is not available".to_string())
-    }
-
-    pub fn take_music_sync_asks(&self) -> Option<mpsc::UnboundedReceiver<MusicSyncCommand>> {
-        self.music_sync_asks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
     }
 
     pub fn take_os_update_asks(&self) -> Option<mpsc::Receiver<OsUpdateCommand>> {
@@ -183,10 +189,20 @@ impl Core {
         let _ = self.asks.commands.send(UiCommand::OpenApp(target));
     }
 
+    pub fn press_key(&self, binding: String) {
+        let _ = self.asks.commands.send(UiCommand::PressKey(binding));
+    }
+
     pub async fn refresh_mfi(&self) -> Result<(), String> {
         let view = crate::mfi::read(&self.mfi_dir);
         let files = crate::mfi::digest(&self.mfi_dir);
-        self.hub.update(|s| s.mfi = view);
+        self.hub.update(|s| {
+            s.mfi = livi_core_proto::state::Mfi {
+                probed: s.mfi.probed,
+                chip: s.mfi.chip.take(),
+                ..view
+            }
+        });
         if self.hub.config().car_play_mfi_files == files {
             return Ok(());
         }
@@ -196,12 +212,28 @@ impl Core {
 
     pub async fn set_config(&self, patch: &Value) -> Result<(), String> {
         let _one_at_a_time = self.config_writes.lock().await;
-        let next = apply_patch(&self.hub.config(), patch)?;
-        self.config_file
-            .save(&next)
-            .map_err(|e| format!("not saved: {e}"))?;
+        let next = self.config_saves.file.patch(&self.hub.config(), patch)?;
         self.hub.update(|s| s.config = next);
+        let wanted = self.config_saves.wanted.fetch_add(1, Ordering::SeqCst) + 1;
+        let (saves, hub) = (self.config_saves.clone(), self.hub.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_QUIET).await;
+            if saves.wanted.load(Ordering::SeqCst) == wanted {
+                saves.write(&hub);
+            }
+        });
         Ok(())
+    }
+
+    pub fn flush_config(&self) {
+        self.config_saves.write(&self.hub);
+    }
+
+    pub async fn save_on_apply(self: Arc<Self>) {
+        let mut applied = self.hub.applied();
+        while applied.changed().await.is_ok() {
+            self.config_saves.write(&self.hub);
+        }
     }
 
     pub fn activity(&self) -> watch::Receiver<Activity> {
@@ -224,6 +256,7 @@ impl Core {
             .map_err(|_| "updates are not available".to_string())
     }
 
+    #[cfg(feature = "net")]
     pub fn relaunch(&self, program: PathBuf) {
         *self.relaunch.lock().unwrap_or_else(|e| e.into_inner()) = Some(program);
         self.restart.store(true, Ordering::SeqCst);
@@ -231,11 +264,21 @@ impl Core {
     }
 
     pub fn media(&self, control: MediaControl) {
-        if self.hub.watch().borrow().local_music.active {
-            let _ = self.ask_local_music(crate::local_music::Ask::Control(control));
-        } else if !self.radio_media(control) {
+        let routed = {
+            let state = self.hub.watch();
+            let s = state.borrow();
+            self.asks.router.media(control, &s, true)
+        };
+        if !routed {
             let _ = self.asks.commands.send(UiCommand::Media(control));
         }
+    }
+
+    fn ask_wifi(&self, ask: crate::system::wifi_client::WifiAsk) -> Result<(), String> {
+        self.wifi_asks
+            .get()
+            .and_then(|asks| asks.send(ask).ok())
+            .ok_or_else(|| "the Wi-Fi client is not available".to_string())
     }
 
     fn ask_radio(&self, ask: RadioAsk) -> Result<(), String> {
@@ -253,15 +296,13 @@ impl Core {
     }
 
     fn phone_resume(&self) {
-        let (radio_on, phone_playing) = {
+        let radio_on = {
             let state = self.hub.watch();
             let s = state.borrow();
-            (
-                s.dab.active || s.fm.active,
-                s.now_playing.playing == Some(true),
-            )
+            s.dab.active || s.fm.active || s.line.active || s.cd.active || s.files.active
         };
-        let _ = self.ask_radio(RadioAsk::Stop);
+        let phone_playing = self.asks.router.phone_plays();
+        self.asks.router.stop_locals();
         if radio_on && !phone_playing {
             let _ = self
                 .asks
@@ -270,13 +311,46 @@ impl Core {
         }
     }
 
-    fn radio_media(&self, control: MediaControl) -> bool {
-        let ask = {
-            let state = self.hub.watch();
-            let s = state.borrow();
-            crate::radio::media_ask(&s.dab, &s.fm, s.sessions.active, control)
+    fn phone_media(&self, control: MediaControl) {
+        let play = matches!(control, MediaControl::Play | MediaControl::PlayPause);
+        let carplay = self.hub.watch().borrow().sessions.active == Some(Protocol::Carplay);
+        let app = self.asks.router.phone_app().filter(|_| play && carplay);
+        let Some(url) = app.as_ref().and_then(music_url) else {
+            let _ = self.asks.commands.send(UiCommand::Media(control));
+            return;
         };
-        ask.is_some_and(|ask| self.ask_radio(ask).is_ok())
+        println!("[core] a car source played last, the phone opens {url}");
+        let _ = self.open_page.send("/projection".into());
+        self.open_app(url);
+    }
+
+    fn hold_clock(&self, pick: Pick) {
+        let _ = self.asks.commands.send(UiCommand::HoldClock(pick));
+    }
+
+    fn local_video(&self) -> bool {
+        self.hub.watch().borrow().files.video
+    }
+
+    fn ask_files(&self, ask: FilesAsk) -> Result<(), String> {
+        self.asks
+            .files
+            .send(ask)
+            .map_err(|_| "the file player is not available".to_string())
+    }
+
+    fn ask_cd(&self, ask: CdAsk) -> Result<(), String> {
+        self.asks
+            .cd
+            .send(ask)
+            .map_err(|_| "the cd player is not available".to_string())
+    }
+
+    fn ask_line(&self, ask: LineAsk) -> Result<(), String> {
+        self.asks
+            .line
+            .send(ask)
+            .map_err(|_| "the line input is not available".to_string())
     }
 
     pub fn goodbye(&self) -> oneshot::Receiver<()> {
@@ -331,6 +405,16 @@ impl Core {
     }
 
     async fn act(&self, action: Action) -> Result<(), String> {
+        if matches!(
+            action,
+            Action::DabPause
+                | Action::DabStop
+                | Action::LinePause
+                | Action::CdPause
+                | Action::FilesPause
+        ) {
+            self.asks.router.let_go();
+        }
         match action {
             Action::SetConfig { patch } => self.set_config(&patch).await,
             Action::Quit => {
@@ -353,22 +437,11 @@ impl Core {
                 Ok(())
             }
             Action::Media { control } => {
-                if self.hub.watch().borrow().local_music.active {
-                    self.ask_local_music(crate::local_music::Ask::Control(control))
-                } else {
-                    self.media(control);
-                    Ok(())
-                }
+                self.media(control);
+                Ok(())
             }
-            Action::LocalMusic { command } => {
-                self.ask_local_music(crate::local_music::Ask::Command(command))
-            }
-            Action::MusicSync { command } => self
-                .music_sync
-                .send(command)
-                .map_err(|_| "Wireless music sync is not available".to_string()),
             Action::PhoneMedia { control } => {
-                let _ = self.asks.commands.send(UiCommand::Media(control));
+                self.phone_media(control);
                 Ok(())
             }
             Action::ImportMfi { file, path } => {
@@ -385,6 +458,13 @@ impl Core {
                 self.refresh_mfi().await
             }
             Action::DabScan => self.ask_radio(RadioAsk::Scan(Band::Dab)),
+            Action::WifiScan => self.ask_wifi(crate::system::wifi_client::WifiAsk::Scan),
+            Action::WifiConnect { ssid, password } => {
+                self.ask_wifi(crate::system::wifi_client::WifiAsk::Join { ssid, password })
+            }
+            Action::WifiForget { ssid } => {
+                self.ask_wifi(crate::system::wifi_client::WifiAsk::Forget { ssid })
+            }
             Action::FmScan => self.ask_radio(RadioAsk::Scan(Band::Fm)),
             Action::DabStopScan => self.ask_radio(RadioAsk::StopScan),
             Action::DabPlay { service_id } => {
@@ -400,6 +480,22 @@ impl Core {
                 self.phone_resume();
                 Ok(())
             }
+            Action::LineResume => self.ask_line(LineAsk::Resume),
+            Action::LinePause => self.ask_line(LineAsk::Pause),
+            Action::CdResume => self.ask_cd(CdAsk::Resume),
+            Action::CdPause => self.ask_cd(CdAsk::Pause),
+            Action::CdTrack { track } => self.ask_cd(CdAsk::Track(track)),
+            Action::CdSeek { ms } => self.ask_cd(CdAsk::Seek(ms)),
+            Action::CdShuffle => self.ask_cd(CdAsk::Shuffle),
+            Action::CdRepeat => self.ask_cd(CdAsk::Repeat),
+            Action::CdEject => self.ask_cd(CdAsk::Eject),
+            Action::FilesOpen { path } => self.ask_files(FilesAsk::Open(path)),
+            Action::FilesPlay { path } => self.ask_files(FilesAsk::Play(path)),
+            Action::FilesResume => self.ask_files(FilesAsk::Resume),
+            Action::FilesPause => self.ask_files(FilesAsk::Pause),
+            Action::FilesSeek { ms } => self.ask_files(FilesAsk::Seek(ms)),
+            Action::FilesShuffle => self.ask_files(FilesAsk::Shuffle),
+            Action::FilesRepeat => self.ask_files(FilesAsk::Repeat),
             Action::DabFavorite {
                 service_id,
                 favorite,
@@ -428,13 +524,18 @@ impl Core {
                 by,
             }),
             Action::Seek { position_ms } => {
-                if self.hub.watch().borrow().local_music.active {
-                    self.ask_local_music(crate::local_music::Ask::Seek(position_ms))
-                } else {
-                    let _ = self.asks.commands.send(UiCommand::Seek(position_ms));
-                    Ok(())
-                }
+                let _ = self.asks.commands.send(UiCommand::Seek(position_ms));
+                Ok(())
             }
+            Action::VideoPlay { playing } if self.local_video() => self.ask_files(if playing {
+                FilesAsk::Resume
+            } else {
+                FilesAsk::Pause
+            }),
+            Action::VideoSeek { position_ms } if self.local_video() => {
+                self.ask_files(FilesAsk::Seek(position_ms))
+            }
+            Action::VideoClose if self.local_video() => self.ask_files(FilesAsk::Close),
             Action::VideoPlay { playing } => {
                 let _ = self.asks.commands.send(UiCommand::VideoPlay(playing));
                 Ok(())
@@ -462,6 +563,22 @@ impl Core {
                 let _ = self.asks.commands.send(UiCommand::StepClusterLayout(by));
                 Ok(())
             }
+            Action::SetDate { year, month, day } => {
+                self.hold_clock(Pick::Date { year, month, day });
+                Ok(())
+            }
+            Action::SetTime {
+                hour,
+                minute,
+                second,
+            } => {
+                self.hold_clock(Pick::Time {
+                    hour,
+                    minute,
+                    second,
+                });
+                Ok(())
+            }
             Action::MoveClusterLayout { layout, by } => {
                 let _ = self
                     .asks
@@ -486,6 +603,11 @@ impl Core {
             }
             Action::ConnectDevice { id } => {
                 tokio::spawn(self.shared.clone().connect_paired(id));
+                Ok(())
+            }
+            Action::AnswerPairing { id, accept } => {
+                self.hub.update(|s| crate::pairing::close(s, id));
+                tokio::spawn(crate::pairing::answer(self.shared.clone(), id, accept));
                 Ok(())
             }
             Action::ApplySettings => {
@@ -603,6 +725,7 @@ async fn client(core: Arc<Core>, stream: UnixStream) -> io::Result<()> {
     }
     println!("[core] {client} connected");
     let mut pages = core.open_page.subscribe();
+    let mut keys = core.asks.ui_keys.subscribe();
     let mut patches = welcome(&core, &mut wr).await?;
     let mut viewer: Option<Viewer> = None;
     let mut link_speed_viewer: Option<LinkSpeedViewer> = None;
@@ -635,6 +758,9 @@ async fn client(core: Arc<Core>, stream: UnixStream) -> io::Result<()> {
                             });
                         }
                         Ok(ToCore::LinkSpeed { on: false }) => link_speed_viewer = None,
+                        Ok(ToCore::Blur(blur)) => {
+                            let _ = core.asks.blur.send(blur);
+                        }
                         Ok(ToCore::Path { path }) => {
                             core.ui_path.send_replace(path);
                         }
@@ -655,10 +781,29 @@ async fn client(core: Arc<Core>, stream: UnixStream) -> io::Result<()> {
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
+            key = keys.recv() => match key {
+                Ok(name) => send(&mut wr, &FromCore::Key { name }).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
         }
     }
     println!("[core] {client} disconnected");
     Ok(())
+}
+
+fn music_url(app: &NowPlaying) -> Option<String> {
+    let apple = app
+        .app_bundle
+        .as_deref()
+        .and_then(|b| b.strip_prefix("com.apple."));
+    let name = apple.or(app.app.as_deref())?;
+    let scheme: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (!scheme.is_empty()).then(|| format!("{scheme}:"))
 }
 
 #[cfg(test)]
@@ -745,9 +890,10 @@ mod tests {
             front: livi,
             sessions: Default::default(),
             now_playing: Default::default(),
-            local_music: Default::default(),
+            audio: None,
             video_playback: None,
-            telemetry: Default::default(),
+            signals: Default::default(),
+            gnss: Default::default(),
             navigation: Default::default(),
             system: Default::default(),
             devices: Default::default(),
@@ -756,6 +902,11 @@ mod tests {
             dab: Default::default(),
             games: Default::default(),
             fm: Default::default(),
+            line: Default::default(),
+            cd: Default::default(),
+            files: Default::default(),
+            library: Default::default(),
+            interaction: None,
             cameras: Vec::new(),
             mfi: Default::default(),
             minidsp: Default::default(),
@@ -796,68 +947,6 @@ mod tests {
         assert!(core.ask_update(UpdateAsk::Install).is_err());
         core.ask_update(UpdateAsk::Check).unwrap();
         assert_eq!(updates.recv().await, Some(UpdateAsk::Check));
-    }
-
-    #[tokio::test]
-    async fn media_and_seek_route_to_local_only_when_it_is_selected() {
-        let dir = TempDir::new();
-        let (core, _, mut asks, _, _) = start_with_asks(&dir);
-        let mut local = core.take_local_music_asks().unwrap();
-
-        core.media(MediaControl::Prev);
-        assert_eq!(
-            asks.commands.recv().await,
-            Some(UiCommand::Media(MediaControl::Prev))
-        );
-        assert!(local.try_recv().is_err());
-        core.act(Action::Media {
-            control: MediaControl::Next,
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            asks.commands.recv().await,
-            Some(UiCommand::Media(MediaControl::Next))
-        );
-        core.act(Action::Seek { position_ms: 1250 }).await.unwrap();
-        assert_eq!(asks.commands.recv().await, Some(UiCommand::Seek(1250)));
-
-        core.hub.update(|s| s.local_music.active = true);
-        core.media(MediaControl::Next);
-        assert!(matches!(
-            local.recv().await,
-            Some(crate::local_music::Ask::Control(MediaControl::Next))
-        ));
-        assert!(asks.commands.try_recv().is_err());
-        core.act(Action::Media {
-            control: MediaControl::PlayPause,
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            local.recv().await,
-            Some(crate::local_music::Ask::Control(MediaControl::PlayPause))
-        ));
-        core.act(Action::Seek {
-            position_ms: 45_000,
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            local.recv().await,
-            Some(crate::local_music::Ask::Seek(45_000))
-        ));
-        core.act(Action::LocalMusic {
-            command: livi_core_proto::message::LocalMusicCommand::Refresh,
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            local.recv().await,
-            Some(crate::local_music::Ask::Command(
-                livi_core_proto::message::LocalMusicCommand::Refresh
-            ))
-        ));
     }
 
     #[tokio::test]
@@ -946,6 +1035,7 @@ mod tests {
 
         let dir = TempDir::new();
         let (core, path, mut asks, _dongle, _update) = start_with_asks(&dir);
+        let mut radio = asks.router.register(crate::media::Kind::Radio);
         let mut ui = Peer::hello(&path).await;
         core.hub.update(|s| s.dab.active = true);
         assert!(matches!(ui.recv().await, Some(FromCore::Patch { .. })));
@@ -958,12 +1048,33 @@ mod tests {
             ui.recv().await,
             Some(FromCore::Reply { id: 1, error: None })
         );
-        let radio = asks.radio.as_mut().unwrap();
-        assert_eq!(radio.recv().await, Some(RadioAsk::Stop));
+        assert_eq!(radio.recv().await, Some(crate::media::Command::Stop));
         assert_eq!(
             asks.commands.recv().await,
             Some(UiCommand::Media(MediaControl::PlayPause))
         );
+    }
+
+    #[test]
+    fn the_phone_app_opens_by_the_name_the_phone_reports() {
+        let app = |name: &str, bundle: &str| NowPlaying {
+            app: Some(name.into()),
+            app_bundle: Some(bundle.into()),
+            ..NowPlaying::default()
+        };
+        assert_eq!(
+            music_url(&app("Spotify", "com.spotify.client")).as_deref(),
+            Some("spotify:")
+        );
+        assert_eq!(
+            music_url(&app("YouTube Music", "com.google.ios.youtubemusic")).as_deref(),
+            Some("youtubemusic:")
+        );
+        assert_eq!(
+            music_url(&app("Musik", "com.apple.Music")).as_deref(),
+            Some("music:")
+        );
+        assert_eq!(music_url(&NowPlaying::default()), None);
     }
 
     #[tokio::test]
@@ -1198,7 +1309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_the_telemetry_asked_for_reaches_every_client() {
+    async fn a_page_the_api_asked_for_reaches_every_client() {
         let dir = TempDir::new();
         let (core, path) = start(&dir);
         let mut main = Peer::hello(&path).await;
@@ -1267,7 +1378,7 @@ mod tests {
     #[tokio::test]
     async fn a_config_change_reaches_every_client_and_the_file() {
         let dir = TempDir::new();
-        let (_core, path) = start(&dir);
+        let (core, path) = start(&dir);
         let mut ui = Peer::hello(&path).await;
         let mut dash = Peer::hello(&path).await;
 
@@ -1290,10 +1401,35 @@ mod tests {
         assert!([&first, &second].contains(&&FromCore::Reply { id: 1, error: None }));
         assert_eq!(dash.recv().await, Some(patch));
 
+        core.flush_config();
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.0.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["huVolume"], 0.5);
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_waits_for_apply_is_saved_once_applied() {
+        use crate::files::config_file::HostFacts;
+
+        let dir = TempDir::new();
+        let (core, _path) = start(&dir);
+        let on_disk = || {
+            ConfigFile::new(dir.0.join("config.json"), dir.0.join("backup.json")).load(&HostFacts {
+                car_name: None,
+                panel: None,
+            })
+        };
+        core.set_config(&json!({ "huVolume": 0.5, "screenWidthMm": { "main": 344 } }))
+            .await
+            .unwrap();
+        core.flush_config();
+        assert_eq!(on_disk().hu_volume, 0.5);
+        assert_eq!(on_disk().screen_width_mm.main, 0);
+
+        core.hub.apply(core.hub.config());
+        core.flush_config();
+        assert_eq!(on_disk().screen_width_mm.main, 344);
     }
 
     #[tokio::test]

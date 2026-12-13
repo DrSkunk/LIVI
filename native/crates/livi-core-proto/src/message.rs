@@ -21,6 +21,13 @@ pub enum ToCore {
     Path { path: String },
     Spectrum { on: bool },
     LinkSpeed { on: bool },
+    Blur(Blur),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Blur {
+    pub screen: Screen,
+    pub band: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +57,9 @@ pub enum FromCore {
     OpenPage {
         path: String,
     },
+    Key {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,12 +74,6 @@ pub enum Action {
     },
     Media {
         control: MediaControl,
-    },
-    LocalMusic {
-        command: LocalMusicCommand,
-    },
-    MusicSync {
-        command: MusicSyncCommand,
     },
     PhoneMedia {
         control: MediaControl,
@@ -95,12 +99,26 @@ pub enum Action {
     ConnectDevice {
         id: String,
     },
+    AnswerPairing {
+        id: u32,
+        accept: bool,
+    },
     NextDevice,
     SelectClusterLayout {
         layout: String,
     },
     StepClusterLayout {
         by: i32,
+    },
+    SetDate {
+        year: i32,
+        month: i32,
+        day: i32,
+    },
+    SetTime {
+        hour: i32,
+        minute: i32,
+        second: i32,
     },
     MoveClusterLayout {
         layout: String,
@@ -127,6 +145,14 @@ pub enum Action {
     },
     DabScan,
     DabStopScan,
+    WifiScan,
+    WifiConnect {
+        ssid: String,
+        password: String,
+    },
+    WifiForget {
+        ssid: String,
+    },
     #[serde(rename_all = "camelCase")]
     DabPlay {
         service_id: u32,
@@ -158,6 +184,32 @@ pub enum Action {
     },
     FmResume,
     PhoneResume,
+    LineResume,
+    LinePause,
+    CdResume,
+    CdPause,
+    CdTrack {
+        track: u32,
+    },
+    CdSeek {
+        ms: u32,
+    },
+    CdShuffle,
+    CdRepeat,
+    CdEject,
+    FilesOpen {
+        path: String,
+    },
+    FilesPlay {
+        path: String,
+    },
+    FilesResume,
+    FilesPause,
+    FilesSeek {
+        ms: u32,
+    },
+    FilesShuffle,
+    FilesRepeat,
     FmFavorite {
         khz: u32,
         favorite: bool,
@@ -268,28 +320,6 @@ pub enum MediaControl {
     Prev,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "camelCase")]
-pub enum LocalMusicCommand {
-    Open,
-    Close,
-    Hide,
-    Refresh,
-    Eject { device: String },
-    Browse { id: String },
-    Play { id: String },
-    PlayPlaylist { id: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MusicSyncCommand {
-    Start,
-    Approve,
-    Reject,
-    Stop,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Radio {
@@ -376,6 +406,17 @@ mod tests {
         let wire = json!({ "type": "spectrum", "bands": [0.5, 1.0] });
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
         assert_eq!(serde_json::from_value::<FromCore>(wire).unwrap(), frame);
+    }
+
+    #[test]
+    fn a_blur_band_names_its_screen() {
+        let ask = ToCore::Blur(Blur {
+            screen: Screen::Cluster,
+            band: Some([0.0, 0.6, 1.0, 0.4]),
+        });
+        let wire = json!({ "type": "blur", "screen": "cluster", "band": [0.0, 0.6, 1.0, 0.4] });
+        assert_eq!(serde_json::to_value(&ask).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ToCore>(wire).unwrap(), ask);
     }
 
     #[test]

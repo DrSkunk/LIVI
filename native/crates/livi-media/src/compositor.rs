@@ -16,10 +16,9 @@ use livi_output_proto::ctrl::{Command, Region, TouchCal};
 use livi_output_proto::readiness::PresentedOutput;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 const TITLEBAR_H: u32 = 32;
-const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
 const TOUCH_BACKLOG: usize = 64;
 
@@ -102,23 +101,35 @@ fn screen_of(role: &str) -> Option<Screen> {
 }
 
 fn display_of(line: &str) -> Option<Display> {
-    let mut words = line.splitn(7, ' ');
-    let (Some("display"), Some(connector), Some(role), Some(current), Some(modes), Some(id)) = (
+    let mut words = line.splitn(8, ' ');
+    let (
+        Some("display"),
+        Some(connector),
+        Some(role),
+        Some(current),
+        Some(default),
+        Some(modes),
+        Some(id),
+    ) = (
         words.next(),
         words.next(),
         words.next(),
         words.next(),
         words.next(),
         words.next(),
-    ) else {
+        words.next(),
+    )
+    else {
         return None;
     };
+    let given = |v: &str| (v != "-").then(|| v.to_string());
     Some(Display {
         connector: connector.to_string(),
         id: id.to_string(),
         panel: words.next().unwrap_or("").trim().to_string(),
         screen: screen_of(role),
-        current: (current != "-").then(|| current.to_string()),
+        current: given(current),
+        panel_default: given(default),
         modes: if modes == "-" {
             Vec::new()
         } else {
@@ -239,8 +250,6 @@ pub struct Ui {
 
 enum Cmd {
     Health,
-    Claim(String, oneshot::Sender<()>),
-    Release(String),
     State(String, String),
 }
 
@@ -251,6 +260,7 @@ pub struct CompositorControl {
     ui: watch::Receiver<Option<Ui>>,
     presented: watch::Receiver<Option<(std::time::Instant, PresentedOutput)>>,
     displays: watch::Receiver<Option<Vec<Display>>>,
+    blurs: watch::Receiver<bool>,
     touches: broadcast::Sender<Input>,
     fullscreen: broadcast::Sender<(Screen, bool)>,
 }
@@ -262,6 +272,7 @@ impl CompositorControl {
         let (ui_tx, ui) = watch::channel(None);
         let (presented_tx, presented) = watch::channel(None);
         let (displays_tx, displays) = watch::channel(None);
+        let (blurs_tx, blurs) = watch::channel(false);
         let (touches, _) = broadcast::channel(TOUCH_BACKLOG);
         let (fullscreen, _) = broadcast::channel(TOUCH_BACKLOG);
         tokio::spawn(
@@ -270,6 +281,7 @@ impl CompositorControl {
                 panels_tx,
                 ui_tx,
                 displays_tx,
+                blurs_tx,
                 touches.clone(),
                 fullscreen.clone(),
                 presented_tx,
@@ -282,6 +294,7 @@ impl CompositorControl {
             ui,
             presented,
             displays,
+            blurs,
             touches,
             fullscreen,
         }
@@ -299,22 +312,16 @@ impl CompositorControl {
         let _ = self.tx.send(Cmd::Health);
     }
 
+    pub fn blurs(&self) -> watch::Receiver<bool> {
+        self.blurs.clone()
+    }
+
     pub fn touches(&self) -> broadcast::Receiver<Input> {
         self.touches.subscribe()
     }
 
     pub fn fullscreen_changes(&self) -> broadcast::Receiver<(Screen, bool)> {
         self.fullscreen.subscribe()
-    }
-
-    pub async fn claim(&self, tag: &str) {
-        let (done, wait) = oneshot::channel();
-        let _ = self.tx.send(Cmd::Claim(tag.to_string(), done));
-        let _ = wait.await;
-    }
-
-    pub fn release(&self, tag: &str) {
-        let _ = self.tx.send(Cmd::Release(tag.to_string()));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -406,6 +413,14 @@ impl CompositorControl {
         ));
     }
 
+    pub fn blur(&self, role: &str, band: Option<[f64; 4]>) {
+        let line = ctrl_line(Command::Blur {
+            role: role.to_string(),
+            band,
+        });
+        let _ = self.tx.send(Cmd::State(format!("blur:{role}"), line));
+    }
+
     pub fn gamma(&self, gamma: f64, contrast: f64, r: f64, g: f64, b: f64) {
         let line = ctrl_line(Command::Gamma([gamma, contrast, r, g, b]));
         let _ = self.tx.send(Cmd::State("__gamma__".into(), line));
@@ -448,15 +463,12 @@ pub fn backdrop_hex(cfg: &Config) -> String {
 struct Actor {
     path: PathBuf,
     writer: Option<tokio::net::unix::OwnedWriteHalf>,
-    outbox: Vec<String>,
     state: Vec<(String, String)>,
-    queue: Vec<(String, oneshot::Sender<()>)>,
-    in_flight: Option<String>,
-    claim_deadline: Option<tokio::time::Instant>,
     panels: watch::Sender<HashMap<String, Panel>>,
     ui: watch::Sender<Option<Ui>>,
     presented: watch::Sender<Option<(std::time::Instant, PresentedOutput)>>,
     displays: watch::Sender<Option<Vec<Display>>>,
+    blurs: watch::Sender<bool>,
     incoming: Option<Incoming>,
     touches: broadcast::Sender<Input>,
     fullscreen: broadcast::Sender<(Screen, bool)>,
@@ -476,6 +488,7 @@ impl Actor {
         panels: watch::Sender<HashMap<String, Panel>>,
         ui: watch::Sender<Option<Ui>>,
         displays: watch::Sender<Option<Vec<Display>>>,
+        blurs: watch::Sender<bool>,
         touches: broadcast::Sender<Input>,
         fullscreen: broadcast::Sender<(Screen, bool)>,
         presented: watch::Sender<Option<(std::time::Instant, PresentedOutput)>>,
@@ -483,15 +496,12 @@ impl Actor {
         Self {
             path,
             writer: None,
-            outbox: Vec::new(),
             state: Vec::new(),
-            queue: Vec::new(),
-            in_flight: None,
-            claim_deadline: None,
             panels,
             ui,
             presented,
             displays,
+            blurs,
             incoming: None,
             touches,
             fullscreen,
@@ -502,7 +512,6 @@ impl Actor {
         let (lines_tx, mut lines) = mpsc::unbounded_channel::<Option<String>>();
         let mut retry = tokio::time::interval(RECONNECT_EVERY);
         loop {
-            let deadline = self.claim_deadline;
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.on_cmd(cmd).await,
@@ -517,9 +526,6 @@ impl Actor {
                         self.displays.send_replace(None);
                     }
                 },
-                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                    self.abort_in_flight().await;
-                }
                 _ = retry.tick(), if self.writer.is_none() => {
                     self.try_connect(&lines_tx).await;
                 }
@@ -547,19 +553,11 @@ impl Actor {
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Health => {
-                if self.writer.is_some() {
-                    self.outbox.push("health\n".to_string());
-                    self.flush().await;
-                }
-            }
-            Cmd::Claim(tag, done) => {
-                self.queue.push((tag, done));
-                self.pump().await;
-            }
-            Cmd::Release(tag) => {
-                self.queue.retain(|(t, _)| *t != tag);
-                if self.in_flight.as_deref() == Some(&tag) {
-                    self.abort_in_flight().await;
+                if let Some(writer) = self.writer.as_mut()
+                    && writer.write_all(b"health\n").await.is_err()
+                {
+                    self.writer = None;
+                    self.presented.send_replace(None);
                 }
             }
             Cmd::State(key, line) => {
@@ -570,32 +568,6 @@ impl Actor {
                 self.flush().await;
             }
         }
-    }
-
-    async fn pump(&mut self) {
-        if self.in_flight.is_some() || self.queue.is_empty() {
-            return;
-        }
-        let (tag, done) = self.queue.remove(0);
-        self.outbox.push(ctrl_line(Command::Claim(tag.clone())));
-        self.flush().await;
-        self.in_flight = Some(tag);
-        self.claim_deadline = Some(tokio::time::Instant::now() + CLAIM_TIMEOUT);
-        let _ = done.send(());
-    }
-
-    async fn abort_in_flight(&mut self) {
-        if let Some(tag) = self.in_flight.take() {
-            self.outbox.push(ctrl_line(Command::Unclaim(tag.clone())));
-            self.flush().await;
-        }
-        self.end_claim().await;
-    }
-
-    async fn end_claim(&mut self) {
-        self.in_flight = None;
-        self.claim_deadline = None;
-        self.pump().await;
     }
 
     async fn on_line(&mut self, line: &str) {
@@ -626,12 +598,6 @@ impl Actor {
                     None => self.state.push((key, line)),
                 }
                 let _ = self.fullscreen.send((screen, on));
-            }
-            Some("bound") => {
-                let tag = &line["bound ".len()..];
-                if self.in_flight.as_deref() == Some(tag) {
-                    self.end_claim().await;
-                }
             }
             Some("panel") => {
                 let parts: Vec<&str> = words.collect();
@@ -689,6 +655,9 @@ impl Actor {
                 }
                 self.take_displays();
             }
+            Some("blurs") => {
+                self.blurs.send_replace(words.next() == Some("1"));
+            }
             Some("ui") => {
                 let (Some(display), node) = (words.next(), words.next()) else {
                     return;
@@ -729,13 +698,8 @@ impl Actor {
         let Some(writer) = self.writer.as_mut() else {
             return;
         };
-        let mut out = self.outbox.concat();
-        for (_, line) in &self.state {
-            out.push_str(line);
-        }
-        if writer.write_all(out.as_bytes()).await.is_ok() {
-            self.outbox.clear();
-        } else {
+        let out: String = self.state.iter().map(|(_, line)| line.as_str()).collect();
+        if writer.write_all(out.as_bytes()).await.is_err() {
             self.writer = None;
             self.presented.send_replace(None);
         }
@@ -893,29 +857,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claims_go_one_at_a_time_until_bound() {
-        let dir = TempDir::new();
-        let (comp, ctrl) = setup(&dir);
-        ctrl.claim("main").await;
-        let (mut rd, mut wr) = comp.accept().await;
-        assert_eq!(line(&mut rd).await, "claim main\n");
-        let second = tokio::spawn({
-            let ctrl = ctrl.clone();
-            async move { ctrl.claim("cluster-cluster").await }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!second.is_finished());
-        wr.write_all(b"bound main\n").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), second)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(line(&mut rd).await, "claim cluster-cluster\n");
-        ctrl.release("cluster-cluster");
-        assert_eq!(line(&mut rd).await, "unclaim cluster-cluster\n");
-    }
-
-    #[tokio::test]
     async fn the_main_shape_is_kept_and_a_missing_size_lets_it_go() {
         let dir = TempDir::new();
         let (comp, ctrl) = setup(&dir);
@@ -1003,7 +944,7 @@ mod tests {
         ctrl.screen("cluster", true, Some((800, 480)));
         let (mut rd, mut wr) = comp.accept().await;
         assert_eq!(line(&mut rd).await, "screen cluster 1 800 480\n");
-        wr.write_all(b"ui wayland-2 /dev/dri/renderD129\npanel main 344 194 1920 1080\ndisplays 2\ntouchpanel HDMI-A-1 ILITEK ILITEK-TP\ndisplay HDMI-A-1 main 1280x720@60 1920x1080,1280x720 DEL-a0b1-00000001 DELL U2415\ndisplay DSI-1 - - 800x480 DSI-1 \n")
+        wr.write_all(b"ui wayland-2 /dev/dri/renderD129\npanel main 344 194 1920 1080\ndisplays 2\ntouchpanel HDMI-A-1 ILITEK ILITEK-TP\ndisplay HDMI-A-1 main 1280x720@60 1920x1080 1920x1080,1280x720 DEL-a0b1-00000001 DELL U2415\ndisplay DSI-1 - - - 800x480 DSI-1 \n")
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), ui.changed())
@@ -1040,6 +981,7 @@ mod tests {
                     panel: "DELL U2415".into(),
                     screen: Some(Screen::Main),
                     current: Some("1280x720@60".into()),
+                    panel_default: Some("1920x1080".into()),
                     modes: vec!["1920x1080".into(), "1280x720".into()],
                     touch: vec!["ILITEK ILITEK-TP".into()],
                 },
@@ -1049,6 +991,7 @@ mod tests {
                     panel: String::new(),
                     screen: None,
                     current: None,
+                    panel_default: None,
                     modes: vec!["800x480".into()],
                     touch: Vec::new(),
                 },

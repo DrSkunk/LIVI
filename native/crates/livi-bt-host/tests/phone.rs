@@ -163,7 +163,7 @@ fn start() -> (Stack, livi_bt_host::Inbox, Phone, std::path::PathBuf) {
         std::thread::current().id()
     ));
     let (stack, inbox) = Stack::start(
-        host_end,
+        livi_netstack::SyncStream::Tcp(host_end),
         Config {
             name: "LIVI".into(),
             keys: keys.clone(),
@@ -198,7 +198,7 @@ fn a_phone_opens_hands_free_and_talks_over_it() {
 
     let keys = std::env::temp_dir().join(format!("livi-bt-phone-{}", std::process::id()));
     let (stack, inbox) = Stack::start(
-        host_end,
+        livi_netstack::SyncStream::Tcp(host_end),
         Config {
             name: "LIVI".into(),
             keys: keys.clone(),
@@ -273,6 +273,77 @@ fn a_phone_opens_hands_free_and_talks_over_it() {
 
     drop(profile);
     phone.talk(&mut session, host_cid, &Happened::Closed(14));
+    let _ = std::fs::remove_file(keys);
+}
+
+#[test]
+fn a_pairing_runs_until_it_ends_or_the_phone_leaves() {
+    let (stack, inbox, phone, keys) = start();
+    let until = |running: bool| {
+        let deadline = Instant::now() + WAIT;
+        while stack.pairing(&PHONE) != running {
+            assert!(Instant::now() < deadline, "pairing never became {running}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let connected = event(
+        0x04,
+        &[&PHONE[..], &[0x0c, 0x02, 0x5a, hci::LINK_ACL]].concat(),
+    );
+    phone.event(connected);
+    assert_eq!(
+        inbox.notices.recv_timeout(WAIT),
+        Ok(Notice::Connected(PHONE))
+    );
+    assert!(!stack.pairing(&PHONE));
+    for end in [
+        event(0x36, &[&[0][..], &PHONE].concat()),
+        event(0x36, &[&[0x05][..], &PHONE].concat()),
+        event(0x05, &[&[0][..], &HANDLE.to_le_bytes(), &[0x13]].concat()),
+    ] {
+        phone.event(event(0x31, &PHONE));
+        until(true);
+        phone.event(end);
+        until(false);
+    }
+    let _ = std::fs::remove_file(keys);
+}
+
+#[test]
+fn a_key_the_phone_no_longer_knows_is_dropped() {
+    let (stack, inbox, phone, keys) = start();
+    let bonded = event(0x18, &[&PHONE[..], &[7; 16], &[5]].concat());
+    let refused = |status: u8| event(0x06, &[&[status][..], &HANDLE.to_le_bytes()].concat());
+    phone.event(event(
+        0x04,
+        &[&PHONE[..], &[0x0c, 0x02, 0x5a, hci::LINK_ACL]].concat(),
+    ));
+    assert_eq!(
+        inbox.notices.recv_timeout(WAIT),
+        Ok(Notice::Connected(PHONE))
+    );
+    phone.event(bonded.clone());
+    assert_eq!(inbox.notices.recv_timeout(WAIT), Ok(Notice::Bonded(PHONE)));
+
+    phone.event(refused(0x05));
+    phone.event(event(0x31, &PHONE));
+    let deadline = Instant::now() + WAIT;
+    while !stack.pairing(&PHONE) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stack.bonded(), [PHONE]);
+
+    phone.event(refused(hci::KEY_MISSING));
+    while !stack.forgotten(&PHONE) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stack.bonded().is_empty());
+
+    phone.event(bonded);
+    assert_eq!(inbox.notices.recv_timeout(WAIT), Ok(Notice::Bonded(PHONE)));
+    assert!(!stack.forgotten(&PHONE));
     let _ = std::fs::remove_file(keys);
 }
 

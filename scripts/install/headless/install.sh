@@ -108,7 +108,6 @@ livi_optional livi_setup_games
 livi_optional livi_install_minidsp_rs
 
 # --- headless only ---
-livi_optional livi_install_video_mode_helper
 livi_optional livi_install_power_helper
 
 echo "→ Enabling seatd"

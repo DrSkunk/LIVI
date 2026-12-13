@@ -9,14 +9,15 @@ name = "livi"
 crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
-iap2-usbmux.workspace = true
+livi-netstack = { workspace = true, features = ["host"] }
 jni = "0.22.4"
 libc.workspace = true
 livi-aaudio.workspace = true
 livi-core.workspace = true
 livi-core-client.workspace = true
 livi-output.workspace = true
-livi-helper.workspace = true
+livi-helper = { workspace = true, features = ["blink"] }
+livi-helper-stack.workspace = true
 livi-output-proto.workspace = true
 livi-ui.workspace = true
 livi-ui-model.workspace = true

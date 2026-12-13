@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use livi_core_proto::message::{Secret, WifiSecurity};
-use livi_core_proto::state::{JoinOutcome, Network, NetworkError, NetworkStatus, WifiNetwork};
+use livi_core_proto::state::{JoinOutcome, Network, NetworkError, NetworkStatus, OsWifiNetwork};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -229,7 +229,7 @@ fn typed<T: DeserializeOwned>(value: Value) -> Result<T, NetworkError> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ScanReply {
-    networks: Vec<WifiNetwork>,
+    networks: Vec<OsWifiNetwork>,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -257,7 +257,7 @@ fn local_time(utc: &str) -> Option<String> {
 #[derive(Debug)]
 enum Done {
     Status(Result<NetworkStatus, NetworkError>),
-    Scan(Result<Vec<WifiNetwork>, NetworkError>),
+    Scan(Result<Vec<OsWifiNetwork>, NetworkError>),
     Connect(String, Result<ConnectReply, NetworkError>),
     Forget(String, Result<(), NetworkError>),
 }
@@ -666,7 +666,7 @@ mod tests {
     #[tokio::test]
     async fn joining_marks_busy_then_reports_the_reason() {
         let (mut run, _finished) = running();
-        run.net.networks = vec![WifiNetwork {
+        run.net.networks = vec![OsWifiNetwork {
             ssid: "Garage".into(),
             ..Default::default()
         }];
@@ -708,7 +708,7 @@ mod tests {
     async fn forgetting_drops_the_profile() {
         let (mut run, _finished) = running();
         run.net.status = typed(serde_json::from_str(STATUS).unwrap()).ok();
-        run.net.networks = vec![WifiNetwork {
+        run.net.networks = vec![OsWifiNetwork {
             ssid: "Garage".into(),
             saved: true,
             ..Default::default()

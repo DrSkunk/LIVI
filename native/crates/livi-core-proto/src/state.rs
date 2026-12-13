@@ -17,7 +17,7 @@ pub struct State {
     pub sessions: Sessions,
     pub now_playing: NowPlaying,
     #[serde(default)]
-    pub local_music: LocalMusic,
+    pub audio: Option<AudioStream>,
     #[serde(default)]
     pub video_playback: Option<VideoPlayback>,
     pub navigation: Navigation,
@@ -25,7 +25,9 @@ pub struct State {
     pub devices: Vec<DeviceView>,
     pub cameras: Vec<CameraView>,
     pub mfi: Mfi,
-    pub telemetry: Map<String, Value>,
+    pub signals: Map<String, Value>,
+    #[serde(default)]
+    pub gnss: Value,
     pub update: Update,
     pub cluster: Cluster,
     pub dab: Dab,
@@ -37,6 +39,16 @@ pub struct State {
     pub network: Network,
     #[serde(default)]
     pub fm: Fm,
+    #[serde(default)]
+    pub cd: Cd,
+    #[serde(default)]
+    pub files: Files,
+    #[serde(default)]
+    pub line: Line,
+    #[serde(default)]
+    pub library: Library,
+    #[serde(default)]
+    pub interaction: Option<Interaction>,
     pub config: Config,
 }
 
@@ -48,7 +60,7 @@ pub struct Network {
     pub available: bool,
     pub status: Option<NetworkStatus>,
     /// The last scan, strongest first.
-    pub networks: Vec<WifiNetwork>,
+    pub networks: Vec<OsWifiNetwork>,
     pub scanned: bool,
     pub scanning: bool,
     /// The SSID being joined.
@@ -122,7 +134,7 @@ pub struct NetClock {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct WifiNetwork {
+pub struct OsWifiNetwork {
     pub ssid: String,
     /// 0-100.
     pub signal: u8,
@@ -212,6 +224,21 @@ pub struct ControllerView {
     pub connected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Interaction {
+    Pairing {
+        id: u32,
+        name: String,
+        mac: String,
+        passkey: Option<u32>,
+    },
+}
+
 impl State {
     pub fn refresh(&mut self, section: &str, value: &Value) -> Result<(), String> {
         fn read<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, String> {
@@ -221,14 +248,15 @@ impl State {
             "front" => self.front = read(value)?,
             "sessions" => self.sessions = read(value)?,
             "nowPlaying" => self.now_playing = read(value)?,
-            "localMusic" => self.local_music = read(value)?,
+            "audio" => self.audio = read(value)?,
             "videoPlayback" => self.video_playback = read(value)?,
             "navigation" => self.navigation = read(value)?,
             "system" => self.system = read(value)?,
             "devices" => self.devices = read(value)?,
             "cameras" => self.cameras = read(value)?,
             "mfi" => self.mfi = read(value)?,
-            "telemetry" => self.telemetry = read(value)?,
+            "signals" => self.signals = read(value)?,
+            "gnss" => self.gnss = read(value)?,
             "update" => self.update = read(value)?,
             "cluster" => self.cluster = read(value)?,
             "dab" => self.dab = read(value)?,
@@ -236,6 +264,11 @@ impl State {
             "minidsp" => self.minidsp = read(value)?,
             "network" => self.network = read(value)?,
             "fm" => self.fm = read(value)?,
+            "cd" => self.cd = read(value)?,
+            "files" => self.files = read(value)?,
+            "line" => self.line = read(value)?,
+            "library" => self.library = read(value)?,
+            "interaction" => self.interaction = read(value)?,
             "config" => self.config = read(value)?,
             _ => return Err(format!("unknown section {section}")),
         }
@@ -278,6 +311,7 @@ pub struct Dab {
     pub signal: DabSignal,
     pub error: Option<String>,
     pub gains_db: Vec<f64>,
+    pub slide: Option<String>,
     /// Last, so comparing two states stops at a changed small field before the logos.
     pub stations: Vec<DabStation>,
 }
@@ -299,10 +333,113 @@ pub struct DabStation {
     pub logo: Option<String>,
 }
 
-/// The stick is the DAB+ one, so its `receiver` in [`Dab`] says whether FM can play too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cd {
+    pub active: bool,
+    pub playing: bool,
+    pub track: u32,
+    #[serde(default)]
+    pub disc: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    pub album: String,
+    pub tracks: u32,
+    pub elapsed_ms: u32,
+    pub duration_ms: u32,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    #[serde(skip)]
+    pub artwork: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Line {
+    pub available: bool,
+    pub active: bool,
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Files {
+    pub active: bool,
+    pub playing: bool,
+    pub file: Option<String>,
+    pub track: u32,
+    pub tracks: u32,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub elapsed_ms: u32,
+    pub duration_ms: u32,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub removable: bool,
+    pub folder: Option<Folder>,
+    pub video: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Folder {
+    pub path: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    pub folder: bool,
+    #[serde(default)]
+    pub video: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Library {
+    pub volumes: Vec<Volume>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Volume {
+    pub kind: VolumeKind,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub tracks: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waking: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VolumeKind {
+    Local,
+    Removable,
+    Cd,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fm {
+    #[serde(default)]
+    pub receiver: Option<String>,
     pub last_station: Option<u32>,
     pub scan: Option<DabScan>,
     pub active: bool,
@@ -373,6 +510,8 @@ pub struct Release {
     pub run: String,
     pub url: Option<String>,
 }
+
+pub const UPDATE_ABORTED: &str = "Aborted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -470,6 +609,18 @@ pub struct Mfi {
     pub identity: bool,
     pub generation: Option<u8>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub probed: bool,
+    #[serde(default)]
+    pub chip: Option<MfiChip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfiChip {
+    pub bus: u32,
+    pub address: u16,
+    pub generation: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -529,6 +680,8 @@ pub struct System {
     pub host_power: Option<HostPower>,
     #[serde(default)]
     pub os_update: OsUpdate,
+    #[serde(default)]
+    pub obd2: Value,
     pub wifi_interfaces: Vec<String>,
     pub bt_adapters: Vec<String>,
     pub interface_models: BTreeMap<String, String>,
@@ -539,10 +692,34 @@ pub struct System {
     pub wifi_countries: Vec<String>,
     pub displays: Vec<Display>,
     pub displays_settable: bool,
+    pub mfi_on_board: bool,
     pub audio_sinks: Vec<AudioDevice>,
     pub audio_sources: Vec<AudioDevice>,
     pub start_page: String,
     pub fonts: Vec<String>,
+    pub utc_offset_minutes: Option<i32>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hushed: bool,
+    #[serde(default)]
+    pub sounding: bool,
+    #[serde(default)]
+    pub display_off: bool,
+    #[serde(default)]
+    pub blurs: bool,
+    #[serde(default)]
+    pub screen_mm: Option<(u32, u32)>,
+    #[serde(default)]
+    pub apply_pending: bool,
+    #[serde(default)]
+    pub wifi_client: WifiClient,
+    #[serde(default)]
+    pub ap_peers: Vec<WifiPeer>,
+    #[serde(default)]
+    pub interfaces: Vec<NetInterface>,
+    #[serde(default)]
+    pub ap_ssid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -558,6 +735,114 @@ pub struct AudioDevice {
 pub struct DongleRadios {
     pub wifi: bool,
     pub bt: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WifiClient {
+    pub scanning: bool,
+    pub joining: bool,
+    pub error: Option<String>,
+    pub failed: Option<String>,
+    pub networks: Vec<WifiNetwork>,
+    pub link: Option<ClientLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub security: String,
+    pub signal: u32,
+    pub freq_mhz: u32,
+    pub in_use: bool,
+    #[serde(default)]
+    pub saved: bool,
+    #[serde(default)]
+    pub away: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientSecurity {
+    Open,
+    Owe,
+    Psk,
+    Sae,
+}
+
+impl ClientSecurity {
+    pub fn of_scan(security: &str) -> Option<Self> {
+        let has = |word: &str| security.split_whitespace().any(|w| w == word);
+        if has("802.1X") || has("WEP") {
+            None
+        } else if has("WPA1") || has("WPA2") {
+            Some(Self::Psk)
+        } else if has("WPA3") {
+            Some(Self::Sae)
+        } else if has("OWE") {
+            Some(Self::Owe)
+        } else if security.trim().is_empty() || security.trim() == "--" {
+            Some(Self::Open)
+        } else {
+            None
+        }
+    }
+
+    pub fn of_key_mgmt(name: &str) -> Option<Self> {
+        [Self::Open, Self::Owe, Self::Psk, Self::Sae]
+            .into_iter()
+            .find(|s| s.key_mgmt() == name)
+    }
+
+    pub fn key_mgmt(self) -> &'static str {
+        match self {
+            Self::Open => "none",
+            Self::Owe => "owe",
+            Self::Psk => "wpa-psk",
+            Self::Sae => "sae",
+        }
+    }
+
+    pub fn needs_password(self) -> bool {
+        matches!(self, Self::Psk | Self::Sae)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClientLink {
+    pub ssid: String,
+    pub bssid: String,
+    pub signal_dbm: Option<i32>,
+    pub freq_mhz: u32,
+    pub width_mhz: u32,
+    pub down_rate: u32,
+    pub up_rate: u32,
+    pub ip: Option<String>,
+    pub dhcp: bool,
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NetInterface {
+    pub name: String,
+    pub up: bool,
+    pub mac: String,
+    pub speed_mbps: Option<u32>,
+    pub ipv4: Vec<String>,
+    pub dhcp: bool,
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WifiPeer {
+    pub mac: String,
+    pub signal_dbm: Option<i32>,
+    pub down_rate: u32,
+    pub up_rate: u32,
+    pub connected_secs: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -658,92 +943,71 @@ pub struct NowPlaying {
     pub elapsed_ms: Option<f64>,
     pub playing: Option<bool>,
     pub artwork: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct LocalMusic {
-    pub active: bool,
-    pub browsing: bool,
-    pub scanned: bool,
-    pub folder: Option<String>,
-    pub folder_name: Option<String>,
-    pub parent: Option<String>,
-    pub entries: Vec<LocalMusicEntry>,
-    pub current_track: Option<String>,
-    pub playing: bool,
-    pub elapsed_ms: Option<f64>,
-    pub duration_ms: Option<f64>,
-    pub audio_level: f64,
-    pub error: Option<String>,
-    pub eject_device: Option<String>,
-    pub ejecting: bool,
-    pub sync: MusicSync,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phone_now_playing: Option<NowPlaying>,
-}
-
-impl Default for LocalMusic {
-    fn default() -> Self {
-        Self {
-            active: false,
-            browsing: false,
-            scanned: false,
-            folder: None,
-            folder_name: None,
-            parent: None,
-            entries: Vec::new(),
-            current_track: None,
-            playing: false,
-            elapsed_ms: None,
-            duration_ms: None,
-            audio_level: 1.0,
-            error: None,
-            eject_device: None,
-            ejecting: false,
-            sync: MusicSync::default(),
-            phone_now_playing: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct MusicSync {
-    pub phase: MusicSyncPhase,
-    pub code: Option<String>,
-    pub verification: Option<String>,
-    pub website: Option<String>,
-    pub last_file: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MusicSyncPhase {
-    #[default]
-    Idle,
-    Starting,
-    Pairing,
-    Pending,
-    Connected,
-    Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalMusicEntry {
-    pub id: String,
-    pub label: String,
-    pub kind: LocalMusicEntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<Player>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
+    #[serde(default, skip_serializing_if = "MediaCaps::is_none")]
+    pub can: MediaCaps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_bundle: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum LocalMusicEntryKind {
-    Folder,
-    Playlist,
-    Track,
+pub enum Player {
+    Phone,
+    Cd,
+    Files,
+    Line,
+    Dab,
+    Fm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCaps {
+    pub pause: bool,
+    pub next: bool,
+    pub previous: bool,
+    pub seek: bool,
+    pub shuffle: bool,
+    pub repeat: bool,
+}
+
+impl MediaCaps {
+    pub const ALL: Self = Self {
+        pause: true,
+        next: true,
+        previous: true,
+        seek: true,
+        shuffle: true,
+        repeat: true,
+    };
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStream {
+    pub codec: String,
+    pub rate: u32,
+    pub bits: u8,
+    pub channels: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered: Option<bool>,
+    pub buffer_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -798,6 +1062,8 @@ pub struct Display {
     pub panel: String,
     pub screen: Option<Screen>,
     pub current: Option<String>,
+    #[serde(default)]
+    pub panel_default: Option<String>,
     pub modes: Vec<String>,
     pub touch: Vec<String>,
 }

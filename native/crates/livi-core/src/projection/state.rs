@@ -6,29 +6,57 @@ use super::*;
 
 impl Projection {
     pub(super) fn apply_settings(&mut self) {
-        println!("[core] applying the settings: helper restart, phones reconnect");
         self.apply_due = None;
-        self.hub.apply();
-        self.helper_restart.notify_one();
-        self.cp.send(CpCmd::DropSessions);
+        if let Some(at) = self.clock.take(now_s()) {
+            tokio::spawn(async move {
+                if crate::gnss::clock::set(at).await {
+                    println!("[clock] set by hand");
+                }
+            });
+        }
+        self.take_effect(self.hub.config());
     }
 
     pub(super) fn apply_when_idle(&mut self) {
-        self.apply_due = (self.sessions.is_empty() && self.hub.apply_pending())
-            .then(|| tokio::time::Instant::now() + APPLY_AFTER_QUIET);
+        let (config, applied) = (self.hub.config(), self.hub.applied_config());
+        let next = apply::held(&config, &applied, !self.sessions.is_empty());
+        let clock = self.clock.any();
+        self.hub
+            .update(|s| s.system.apply_pending = clock || next != config);
+        self.apply_due = (next != applied).then(|| tokio::time::Instant::now() + APPLY_AFTER_QUIET);
+    }
+
+    pub(super) fn hold_clock(&mut self, pick: crate::gnss::clock::Pick) {
+        self.clock.pick(now_s(), pick);
+        self.apply_when_idle();
     }
 
     pub(super) fn apply_idle(&mut self) {
         self.apply_due = None;
-        if !self.sessions.is_empty() {
-            return;
+        let next = apply::held(
+            &self.hub.config(),
+            &self.hub.applied_config(),
+            !self.sessions.is_empty(),
+        );
+        self.take_effect(next);
+    }
+
+    fn take_effect(&mut self, next: Config) {
+        if let Some((before, after)) = self.hub.apply(next) {
+            if self.sessions.is_empty() {
+                if helper::starts_differently(&before, &after) {
+                    println!(
+                        "[core] settings applied with no phone connected, the helper restarts"
+                    );
+                    self.helper_restart.notify_one();
+                }
+            } else if apply::restarts_sessions(&before, &after) {
+                println!("[core] applying the settings: helper restart, phones reconnect");
+                self.helper_restart.notify_one();
+                self.cp.send(CpCmd::DropSessions);
+            }
         }
-        if let Some((before, after)) = self.hub.apply()
-            && helper::starts_differently(&before, &after)
-        {
-            println!("[core] settings applied with no phone connected, the helper restarts");
-            self.helper_restart.notify_one();
-        }
+        self.apply_when_idle();
     }
 
     pub(super) fn activity(&self, change: impl FnOnce(&mut Activity)) {
@@ -56,7 +84,14 @@ impl Projection {
         }
     }
 
-    pub(super) fn on_state(&mut self, cfg: Config, telemetry: Map<String, Value>) {
+    pub(super) fn on_local_video(&mut self, local: Option<VideoPlayback>) {
+        if self.local_video != local {
+            self.local_video = local;
+            self.publish();
+        }
+    }
+
+    pub(super) fn on_state(&mut self, cfg: Config, signals: Map<String, Value>) {
         let camera = self.reverse_camera();
         if cfg != self.config_seen {
             self.on_config(&cfg);
@@ -72,17 +107,19 @@ impl Projection {
             }
             self.apply_when_idle();
         }
-        if telemetry != self.telemetry_seen {
-            let allowed = self.cp_telemetry.video_allowed();
-            self.cp_telemetry
-                .follow(&self.telemetry_seen, &telemetry, &self.cp);
-            self.aa_telemetry
-                .follow(&self.telemetry_seen, &telemetry, &self.aa);
-            if let Some(reversing) = reversing(&telemetry) {
+        if signals != self.signals_seen {
+            self.aa_signals.left_hand_drive =
+                self.config_seen.hand == livi_core_proto::config::HandDriveType::Lhd;
+            let allowed = self.cp_signals.video_allowed();
+            self.cp_signals
+                .follow(&self.signals_seen, &signals, &self.cp);
+            self.aa_signals
+                .follow(&self.signals_seen, &signals, &self.aa);
+            if let Some(reversing) = reversing(&signals) {
                 self.reversing = reversing;
             }
-            self.telemetry_seen = telemetry;
-            if self.cp_telemetry.video_allowed() != allowed {
+            self.signals_seen = signals;
+            if self.cp_signals.video_allowed() != allowed {
                 self.publish();
             }
         }
@@ -112,7 +149,17 @@ impl Projection {
         self.cp.send(CpCmd::NightModes(cfg.night_modes()));
         self.bindings = cfg.bindings.clone();
         self.stream_volumes_to_phone();
-        let level = self.level(AudioKind::Media);
-        self.hub.update(|s| s.local_music.audio_level = level);
     }
+}
+
+pub(super) fn local_video(files: &livi_core_proto::state::Files) -> Option<VideoPlayback> {
+    files.video.then(|| VideoPlayback {
+        playing: files.playing,
+        position_ms: f64::from(files.elapsed_ms),
+        duration_ms: (files.duration_ms > 0).then(|| f64::from(files.duration_ms)),
+    })
+}
+
+pub(super) fn now_s() -> i64 {
+    (livi_base::time::unix_ms() / 1000.0) as i64
 }

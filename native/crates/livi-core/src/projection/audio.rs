@@ -37,30 +37,23 @@ impl Projection {
         self.duck_level = level.clamp(0.0, 1.0);
         self.duck_ramp_ms = ramp_ms;
         self.push_level(AudioKind::Media, ramp_ms);
-        let level = self.level(AudioKind::Media);
-        self.hub.update(|s| s.local_music.audio_level = level);
         self.duck_beside(self.duck_level, ramp_ms);
     }
 
     pub(super) fn duck_beside(&self, level: f64, ramp_ms: u32) {
-        if let Some(radio) = &self.radio {
-            let _ = radio.send(crate::radio::RadioAsk::Duck { level, ramp_ms });
-        }
+        self.router.duck(level, ramp_ms);
         if let Some(airplay) = &self.ap_audio {
             airplay.duck(level, ramp_ms);
         }
     }
 
     pub(super) fn stream_volumes_to_phone(&self) {
-        let levels = serde_json::json!({
-            "audioVolume": self.levels.music,
-            "navVolume": self.levels.nav,
-            "callVolume": self.levels.call,
-            "voiceAssistantVolume": self.levels.voice,
-        });
-        if let serde_json::Value::Object(levels) = levels {
-            self.cp.send(CpCmd::Gauges(levels));
-        }
+        self.cp.send(CpCmd::StreamLevels(StreamLevels {
+            music: self.levels.music,
+            nav: self.levels.nav,
+            call: self.levels.call,
+            voice: self.levels.voice,
+        }));
     }
 
     pub(super) fn on_duck(&mut self, link: Link, level: f64, duration_ms: u32) {

@@ -6,7 +6,7 @@
 //! joins a Wi-Fi network.
 
 use livi_core_proto::message::{Action, Secret, WifiSecurity};
-use livi_core_proto::state::{NetDevice, Network, NetworkError, NetworkStatus, WifiNetwork};
+use livi_core_proto::state::{NetDevice, Network, NetworkError, NetworkStatus, OsWifiNetwork};
 use serde_json::Value;
 
 use super::info;
@@ -182,7 +182,7 @@ fn signal(level: u8) -> u8 {
 
 fn network_row(
     i: usize,
-    n: &WifiNetwork,
+    n: &OsWifiNetwork,
     status: Option<&NetworkStatus>,
     busy: bool,
     t: &Strings,

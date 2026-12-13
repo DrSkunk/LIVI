@@ -101,8 +101,11 @@ fn settings(cfg: &Config) -> HelperSettings {
         channel: cfg.wifi_channel,
         country: cfg.country.clone(),
         source_version: cfg.car_play_source_version.clone(),
-        mfi_i2c_bus: cfg.car_play_mfi_i2c_bus,
-        mfi_power_gpio: cfg.car_play_mfi_power_gpio,
+        mfi_power_gpio: if livi_core_proto::helper::board_mfi() {
+            -1
+        } else {
+            cfg.car_play_mfi_power_gpio
+        },
     }
 }
 
@@ -206,6 +209,7 @@ pub enum Helper {
 
 pub struct Spec {
     pub helper: Helper,
+    pub ready: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     pub start: Box<dyn Fn() -> HelperStart + Send + Sync>,
     pub restart: Arc<Notify>,
     pub use_sudo: bool,
@@ -295,7 +299,13 @@ fn forward_lines(child: &mut Child) {
     }
 }
 
-async fn run(spec: Spec, stop: watch::Receiver<bool>) {
+async fn run(mut spec: Spec, mut stop: watch::Receiver<bool>) {
+    if let Some(ready) = spec.ready.take() {
+        tokio::select! {
+            _ = ready => {}
+            _ = stop.changed() => return,
+        }
+    }
     match spec.helper.clone() {
         Helper::Process(bin) => run_process(&bin, spec, stop).await,
         Helper::InProcess(helper) => run_in_process(helper, spec, stop).await,
@@ -444,6 +454,7 @@ mod tests {
             } else {
                 "/home/u/.config/LIVI/driver/livi-helperd"
             })),
+            ready: None,
             start: Box::new(|| start("test-car")),
             restart: Arc::new(Notify::new()),
             use_sudo,
@@ -602,6 +613,7 @@ mod tests {
         let bin = script(&dir, &format!("echo x >> {}", count.display()));
         let sup = HelperSupervisor::start(Spec {
             helper: Helper::Process(bin),
+            ready: None,
             start: Box::new(|| start("")),
             restart: Arc::new(Notify::new()),
             use_sudo: false,
@@ -632,6 +644,7 @@ mod tests {
         let bin = script(&dir, "exec sleep 30");
         let sup = HelperSupervisor::start(Spec {
             helper: Helper::Process(bin),
+            ready: None,
             start: Box::new(|| start("1")),
             restart: Arc::new(Notify::new()),
             use_sudo: false,
@@ -666,6 +679,7 @@ mod tests {
                     .unwrap();
                 Ok(Box::new(Running(events.clone())))
             })),
+            ready: None,
             start: Box::new(move || {
                 let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 start(&i.to_string())
@@ -703,6 +717,7 @@ mod tests {
         let built = n.clone();
         let sup = HelperSupervisor::start(Spec {
             helper: Helper::Process(bin),
+            ready: None,
             start: Box::new(move || {
                 let i = built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 start(&i.to_string())

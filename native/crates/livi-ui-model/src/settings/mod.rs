@@ -5,8 +5,8 @@
 pub mod calibration;
 pub mod color;
 pub mod custom;
+pub mod mask;
 pub mod node;
-pub mod restart;
 pub mod schemas;
 pub mod sources;
 pub mod value;
@@ -14,19 +14,9 @@ pub mod view;
 
 use node::{Label, Node};
 
-pub const STATE_READ: [&str; 12] = [
-    "config",
-    "system",
-    "telemetry",
-    "mfi",
-    "dab",
-    "fm",
-    "update",
-    "sessions",
-    "devices",
-    "cluster",
-    "cameras",
-    "network",
+pub const STATE_READ: [&str; 14] = [
+    "config", "audio", "system", "signals", "gnss", "mfi", "dab", "fm", "update", "sessions",
+    "devices", "cluster", "cameras", "network",
 ];
 
 pub fn schema() -> Node {
@@ -137,7 +127,7 @@ mod tests {
             all.iter()
                 .filter(|n| matches!(n.kind, Kind::Custom(_)))
                 .count(),
-            22
+            34
         );
         for page in [
             CustomPage::DabReceiver,

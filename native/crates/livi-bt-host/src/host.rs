@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use livi_net::tunnel::{self, PACKET_MAX};
+use livi_netstack::SyncStream;
 
 use crate::Error;
 use crate::hci::{self, Addr, Event, text};
@@ -25,7 +26,7 @@ const COMMAND_STALL: Duration = Duration::from_secs(2);
 const PAGE_WAIT: Duration = Duration::from_secs(10);
 const SECURE_WAIT: Duration = Duration::from_secs(30);
 const STEP_WAIT: Duration = Duration::from_secs(10);
-const IO_CAPABILITY: [u8; 3] = [0x03, 0x00, 0x04];
+const IO_CAPABILITY: [u8; 3] = [0x01, 0x00, 0x05];
 const EVENT_MASK: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x3d];
 const CLASS: [u8; 3] = [0x20, 0x04, 0x20];
 const VOICE_16BIT: u16 = 0x0060;
@@ -61,6 +62,11 @@ pub enum Notice {
     Connected(Addr),
     Disconnected(Addr),
     Bonded(Addr),
+    Confirm {
+        peer: Addr,
+        passkey: u32,
+        name: String,
+    },
     Ended,
 }
 
@@ -82,7 +88,7 @@ pub struct Stack {
 }
 
 struct Shared {
-    tunnel: Mutex<TcpStream>,
+    tunnel: Mutex<SyncStream>,
     state: Mutex<State>,
     changed: Condvar,
     outlets: Mutex<Option<Outlets>>,
@@ -179,6 +185,9 @@ struct State {
     pages: HashMap<Addr, Option<Result<u16, u8>>>,
     keys: Keys,
     offered: HashSet<Service>,
+    asking: HashMap<Addr, u32>,
+    pairing: HashSet<Addr>,
+    forgotten: HashSet<Addr>,
 }
 
 impl State {
@@ -373,6 +382,17 @@ impl Shared {
                             *page = Some(Err(status));
                         }
                     }
+                    if opcode == hci::REMOTE_NAME_REQUEST {
+                        let unnamed: Vec<(Addr, u32)> = st.asking.drain().collect();
+                        drop(guard);
+                        for (peer, passkey) in unnamed {
+                            self.notice(Notice::Confirm {
+                                peer,
+                                passkey,
+                                name: String::new(),
+                            });
+                        }
+                    }
                 }
             }
             Event::ConnectionRequest { addr, link } => {
@@ -425,6 +445,7 @@ impl Shared {
                 reason,
             } => {
                 if let Some(mut link) = st.links.remove(&handle) {
+                    st.pairing.remove(&link.addr);
                     st.acl_free = (st.acl_free + link.in_flight).min(st.acl_max);
                     st.acl.retain(|(h, _)| *h != handle);
                     link.close();
@@ -443,7 +464,14 @@ impl Shared {
             Event::AuthenticationComplete { status, handle } => {
                 if let Some(link) = st.links.get_mut(&handle) {
                     link.auth = Some(status);
-                    if status != 0 {
+                    if status == hci::KEY_MISSING && st.keys.get(&link.addr).is_some() {
+                        println!(
+                            "[bt] {} no longer knows its pairing, dropping the key",
+                            text(&link.addr)
+                        );
+                        st.keys.forget(&link.addr);
+                        st.forgotten.insert(link.addr);
+                    } else if status != 0 {
                         println!(
                             "[bt] {} did not authenticate: {}",
                             text(&link.addr),
@@ -477,26 +505,46 @@ impl Shared {
             },
             Event::LinkKeyNotification { addr, key, kind } => {
                 st.keys.put(addr, key, kind);
+                st.forgotten.remove(&addr);
                 println!("[bt] bonded with {}", text(&addr));
                 drop(guard);
                 self.notice(Notice::Bonded(addr));
             }
             Event::IoCapabilityRequest(addr) => {
+                st.pairing.insert(addr);
                 st.command(
                     hci::IO_CAPABILITY_REPLY,
                     &[&addr[..], &IO_CAPABILITY].concat(),
                 );
             }
-            Event::UserConfirmationRequest(addr) => {
-                println!("[bt] {} wants to bond, confirming", text(&addr));
-                st.command(hci::USER_CONFIRM_REPLY, &addr);
-            }
-            Event::SimplePairingComplete { status, addr } if status != 0 => {
-                println!(
-                    "[bt] pairing with {} failed: {}",
-                    text(&addr),
-                    hci::reason(status)
+            Event::UserConfirmationRequest { addr, passkey } => {
+                println!("[bt] {} wants to bond, asking for its name", text(&addr));
+                st.asking.insert(addr, passkey);
+                st.command(
+                    hci::REMOTE_NAME_REQUEST,
+                    &[&addr[..], &[0x01, 0x00, 0x00, 0x00]].concat(),
                 );
+            }
+            Event::RemoteName { status, addr, name } => {
+                if let Some(passkey) = st.asking.remove(&addr) {
+                    let name = if status == 0 { name } else { String::new() };
+                    drop(guard);
+                    self.notice(Notice::Confirm {
+                        peer: addr,
+                        passkey,
+                        name,
+                    });
+                }
+            }
+            Event::SimplePairingComplete { status, addr } => {
+                st.pairing.remove(&addr);
+                if status != 0 {
+                    println!(
+                        "[bt] pairing with {} failed: {}",
+                        text(&addr),
+                        hci::reason(status)
+                    );
+                }
             }
             Event::SyncConnectionComplete(sync) => {
                 if sync.status != 0 {
@@ -844,7 +892,7 @@ fn call_pump(shared: &Shared, handle: u16, socket: &UnixDatagram) {
     }
 }
 
-fn read_tunnel(shared: &Arc<Shared>, mut stream: TcpStream) {
+fn read_tunnel(shared: &Arc<Shared>, mut stream: SyncStream) {
     let mut buf = [0u8; PACKET_MAX];
     loop {
         match tunnel::receive(&mut stream, &mut buf) {
@@ -921,7 +969,7 @@ fn write_acl(shared: &Shared) {
 }
 
 impl Stack {
-    pub fn start(tunnel: TcpStream, cfg: Config) -> Result<(Stack, Inbox), Error> {
+    pub fn start(tunnel: SyncStream, cfg: Config) -> Result<(Stack, Inbox), Error> {
         let reader = tunnel.try_clone().map_err(Error::Tunnel)?;
         let (incoming, incoming_rx) = mpsc::channel();
         let (calls, calls_rx) = mpsc::channel();
@@ -944,6 +992,9 @@ impl Stack {
                 pages: HashMap::new(),
                 keys: Keys::load(cfg.keys),
                 offered: HashSet::new(),
+                asking: HashMap::new(),
+                pairing: HashSet::new(),
+                forgotten: HashSet::new(),
             }),
             changed: Condvar::new(),
             outlets: Mutex::new(Some(Outlets {
@@ -1111,6 +1162,14 @@ impl Stack {
         self.shared.state().handle_of(peer).is_some()
     }
 
+    pub fn forgotten(&self, peer: &Addr) -> bool {
+        self.shared.state().forgotten.contains(peer)
+    }
+
+    pub fn pairing(&self, peer: &Addr) -> bool {
+        self.shared.state().pairing.contains(peer)
+    }
+
     pub fn in_use(&self, peer: &Addr) -> bool {
         let st = self.shared.state();
         st.links
@@ -1128,6 +1187,15 @@ impl Stack {
             );
         }
         handle.is_some()
+    }
+
+    pub fn confirm(&self, peer: &Addr, accept: bool) {
+        let opcode = if accept {
+            hci::USER_CONFIRM_REPLY
+        } else {
+            hci::USER_CONFIRM_NEGATIVE_REPLY
+        };
+        self.queue(opcode, peer);
     }
 
     pub fn forget(&self, peer: &Addr) {

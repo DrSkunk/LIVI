@@ -56,6 +56,22 @@ nusb is dual-licensed under the **MIT OR Apache-2.0** license.
 
 https://github.com/kevinmehall/nusb
 
+### Eclipse KUKSA protocol definitions
+
+This application bundles the **kuksa.val.v2** protobuf definitions of Eclipse KUKSA (compiled into `livi-core`, which talks to the KUKSA Databroker).
+
+They are licensed under the **Apache License 2.0**, Copyright Contributors to the Eclipse Foundation.
+
+https://github.com/eclipse-kuksa/kuksa-proto
+
+### COVESA Vehicle Signal Specification
+
+This application bundles the **Vehicle Signal Specification 6.1** catalogue of COVESA (`native/crates/livi-core-proto/vss/vss-6.1.json`, compiled into `livi-core`), taken unchanged from the official release.
+
+It is licensed under the **Mozilla Public License 2.0 (MPL-2.0)**, Copyright COVESA.
+
+https://github.com/COVESA/vehicle_signal_specification
+
 ### Roboto
 
 This application bundles the **Roboto** font.
@@ -80,3 +96,12 @@ This application bundles icons from Google's **Material Icons**.
 Material Icons are licensed under the **Apache License 2.0**.
 
 https://github.com/google/material-design-icons
+
+### Raontech DAB stick register sequences
+
+The chip register sequences in `livi-raon` (the "DAB USB Dongle", USB 16C0:05DC) come from **omri-usb** by IRT GmbH, as ported to Rust in **dabstick**.
+
+Both are licensed under the **GNU Lesser General Public License, version 2.1 or later** and are used here under the GPL, as section 3 of that license allows.
+
+https://github.com/hradio/omri-usb
+https://github.com/Delorean12DMC/dabstick

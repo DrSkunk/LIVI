@@ -6,15 +6,9 @@ use super::*;
 
 pub(super) fn show_dialog(c: &mut Controller, s: &SettingsState, dialog: Option<Dialog>) {
     let Some(d) = dialog else {
-        c.dismissed = None;
         c.dialog = None;
         return;
     };
-    if c.dismissed.as_deref() == Some(d.key.as_str()) {
-        c.dialog = None;
-        return;
-    }
-    c.dismissed = None;
     let mut at = 0;
     let data: Vec<RowData> = d
         .rows

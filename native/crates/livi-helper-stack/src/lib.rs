@@ -14,10 +14,13 @@ mod error;
 pub mod events;
 pub mod file_transfer;
 pub mod framing;
+#[cfg(target_os = "linux")]
+pub mod gateway;
 pub mod hfp;
 pub mod ident;
 pub mod livi_sock;
 pub mod net;
+pub mod pairing;
 pub mod privileged;
 pub mod reconnect;
 pub mod sco;
@@ -25,9 +28,13 @@ pub mod shared_sock;
 pub mod state;
 pub mod vehicle;
 pub mod wifi_ap;
+#[cfg(all(target_os = "linux", feature = "nm"))]
+pub mod wifi_client;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 pub mod bt;
+#[cfg(all(target_os = "linux", feature = "bluez"))]
+pub mod lost_bond;
 pub mod mfi_async;
 
 use std::future::Future;

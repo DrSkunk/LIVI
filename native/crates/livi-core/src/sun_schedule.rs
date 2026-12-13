@@ -5,9 +5,9 @@
 //! Sunrise / sunset day-night switching (`appearanceMode: "sun"`).
 //!
 //! Once a minute the sun's elevation at the car's position decides whether it
-//! is night. A transition is pushed into telemetry as `nightMode` (phones,
+//! is night. A transition updates `nightMode` (phones,
 //! cluster, red night accent) and `darkMode` (LIVI theme), so everything
-//! switches together. Position comes from the GNSS fix in telemetry, else the
+//! switches together. Position comes from the VSS GNSS fix, else the
 //! configured `sunLatitude` / `sunLongitude`; with neither (0/0 = unset)
 //! nothing is switched. Nothing is switched either until the wall clock is
 //! trusted, see [`ClockTrust`].
@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use livi_core_proto::config::{AppearanceMode, Config};
+use livi_core_proto::vss::paths as p;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
-use crate::gnss::clock::CLAIM_FILE as GNSS_CLAIM_FILE;
 use crate::server::Core;
+use livi_base::run::GPS_CLOCK as GNSS_CLAIM_FILE;
 
 const TICK: Duration = Duration::from_secs(60);
 const SUNSET_ALTITUDE_DEG: f64 = -0.833;
@@ -286,7 +286,7 @@ impl ClockTrust {
     }
 }
 
-pub async fn run(core: Arc<Core>, telemetry: mpsc::UnboundedSender<Value>) {
+pub async fn run(core: Arc<Core>) {
     let mut state = core.hub.watch();
     let mut setup = Setup::of(&state.borrow_and_update().config);
     let mut trust = ClockTrust::system();
@@ -307,17 +307,29 @@ pub async fn run(core: Arc<Core>, telemetry: mpsc::UnboundedSender<Value>) {
                 setup = next;
             }
         }
-        let gps = state.borrow().telemetry.get("gps").cloned();
+        let gps = {
+            let state = state.borrow();
+            json!({
+                "lat": state.signals.get(p::CurrentLocation::Latitude),
+                "lng": state.signals.get(p::CurrentLocation::Longitude),
+            })
+        };
         let now = now_ms();
         if let Some(night) =
-            schedule.evaluate(&setup, gps.as_ref(), now, || trust.check(now).is_some())
+            schedule.evaluate(&setup, Some(&gps), now, || trust.check(now).is_some())
         {
             println!("[sun] switching to {}", if night { "night" } else { "day" });
-            let _ = telemetry.send(json!({
-                "nightMode": night,
+            let patch = json!({
+                "appearanceMode": "sun",
+                "mainUiNightMode": night,
+                "mainMapNightMode": night,
+                "clusterUiNightMode": night,
+                "clusterMapNightMode": night,
                 "darkMode": night,
-                "clusterNightMode": null,
-            }));
+            });
+            if let Err(error) = core.set_config(&patch).await {
+                eprintln!("[sun] could not switch appearance: {error}");
+            }
         }
     }
 }
