@@ -43,15 +43,33 @@ component KeyCap inherits Rectangle {
         y: 0;
         width: root.width - root.gap;
         height: root.height;
-        border-radius: 6px;
-        background: root.data.kind == KeyKind.done ? (touch.pressed ? Theme.highlight : Theme.primary) : touch.pressed ? Theme.button-active : Theme.button;
-        border-width: root.focused ? 2px : 0;
-        border-color: root.data.kind == KeyKind.done ? Theme.text : Theme.primary;
+        border-radius: Theme.comand ? Theme.radius : 6px;
+        background: Theme.comand
+            ? root.data.kind == KeyKind.done
+                ? (touch.pressed ? Theme.highlight : Theme.primary)
+                : (touch.pressed ? Theme.key-lit : Theme.key)
+            : root.data.kind == KeyKind.done ? (touch.pressed ? Theme.highlight : Theme.primary) : touch.pressed ? Theme.button-active : Theme.button;
+        border-width: Theme.comand ? 1px : root.focused ? 2px : 0;
+        border-color: Theme.comand
+            ? root.focused ? Theme.focus-color : root.data.kind == KeyKind.done ? Theme.key-lit-edge : Theme.key-edge
+            : root.data.kind == KeyKind.done ? Theme.text : Theme.primary;
+        drop-shadow-blur: Theme.comand && root.focused ? 8px : 0;
+        drop-shadow-color: Theme.focus-color.with-alpha(0.35);
+
+        if Theme.comand: Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 1px;
+            border-radius: Theme.radius;
+            background: root.data.kind == KeyKind.done ? Theme.key-lit-edge : Theme.bevel-light;
+        }
 
         if root.data.kind == KeyKind.char || root.data.kind == KeyKind.layer: Text {
             text: root.data.label;
-            color: Theme.text;
+            color: Theme.comand && root.data.kind == KeyKind.done ? Theme.key-lit-text : Theme.text;
             font-size: root.data.kind == KeyKind.layer ? min(parent.height * 0.36, 18px) : min(parent.height * 0.48, 26px);
+            letter-spacing: Theme.tracking;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -61,7 +79,7 @@ component KeyCap inherits Rectangle {
             viewbox-width: 24;
             viewbox-height: 24;
             commands: "M 12 3 L 21 12 L 16 12 L 16 20 L 8 20 L 8 12 L 3 12 Z";
-            stroke: Theme.text;
+            stroke: Theme.comand && Keyboard.shifted ? Theme.primary : Theme.text;
             stroke-width: 1.5px;
             fill: Keyboard.shifted ? Theme.text : transparent;
         }
@@ -71,14 +89,14 @@ component KeyCap inherits Rectangle {
             viewbox-width: 24;
             viewbox-height: 24;
             commands: "M 8 5 L 21 5 L 21 19 L 8 19 L 2 12 Z M 11 9 L 17 15 M 17 9 L 11 15";
-            stroke: Theme.text;
+            stroke: Theme.comand && root.focused ? Theme.primary : Theme.text;
             stroke-width: 1.5px;
         }
         if root.data.kind == KeyKind.left || root.data.kind == KeyKind.right || root.data.kind == KeyKind.done: Image {
             width: min(parent.height * 0.5, 24px);
             height: self.width;
             source: root.data.kind == KeyKind.left ? @image-url("icons/WestOutlined.svg") : root.data.kind == KeyKind.right ? @image-url("icons/EastOutlined.svg") : @image-url("icons/SubdirectoryArrowLeft.svg");
-            colorize: Theme.text;
+            colorize: Theme.comand && root.focused ? Theme.primary : Theme.text;
         }
     }
     touch := TouchArea {
@@ -106,7 +124,12 @@ export component KeyboardPanel inherits Rectangle {
     property <length> unit: min((root.width - 2 * root.gap) / max(Keyboard.columns, 1), root.key-h * 1.5);
 
     height: Keyboard.rows.length * (root.key-h + root.gap) + root.gap;
-    background: Theme.paper;
+    border-radius: Theme.comand ? Theme.radius : 0px;
+    border-width: Theme.comand ? 1px : 0px;
+    border-color: Theme.rule;
+    background: Theme.comand ? Theme.panel : Theme.paper;
+    drop-shadow-blur: Theme.comand ? 24px : 0px;
+    drop-shadow-color: Theme.panel-shadow;
     TouchArea {}
     VerticalLayout {
         padding: root.gap;

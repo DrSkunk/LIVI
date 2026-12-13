@@ -23,7 +23,7 @@ export component Dashboard inherits Rectangle {
     property <length> left: root.area-x + (root.area-width - 1280 * u) / 2;
     property <length> top: root.area-y + (root.area-height - 720 * u) / 2;
     property <float> push: max(0, (root.area-width / u - 1280) / 2);
-    property <color> pointer: DashState.has-accent ? DashState.accent : Theme.text;
+    property <color> pointer: DashState.has-accent ? DashState.accent : Theme.comand ? Theme.primary : Theme.text;
     property <color> major: DashState.has-accent ? DashState.accent : Theme.text-secondary;
     property <color> shade: Theme.dark ? #0000008c : #ffffffb8;
     property <color> plate: Theme.dark ? #00000099 : #ffffffc7;

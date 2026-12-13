@@ -18,7 +18,7 @@ export component TouchCalibration inherits Rectangle {
     property <length> cy: root.height * TouchCalibrationState.target-y;
     property <length> arm: 28px;
 
-    background: Theme.background;
+    background: Theme.backdrop;
 
     TouchArea {
         pointer-event(e) => {
@@ -59,8 +59,17 @@ export component TouchCalibration inherits Rectangle {
         y: (root.height - self.height) / 2;
         width: 56px;
         height: 56px;
-        border-radius: 28px;
-        background: Theme.surface;
+        border-radius: Theme.comand ? Theme.radius : 28px;
+        border-width: Theme.comand ? 1px : 0px;
+        border-color: Theme.key-edge;
+        background: Theme.comand ? Theme.key : Theme.surface;
+        if Theme.comand: Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 1px;
+            background: Theme.bevel-light;
+        }
 
         Image {
             width: 28px;

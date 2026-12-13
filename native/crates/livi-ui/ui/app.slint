@@ -286,9 +286,15 @@ export component AppWindow inherits Window {
             if root.page == Page.camera && !root.camera-found: Rectangle {
                 background: Theme.backdrop;
                 Text {
-                    text: root.no-camera;
+                    x: Theme.comand ? (parent.width - self.width) / 2 : 0px;
+                    y: Theme.comand ? (parent.height - self.height) / 2 : 0px;
+                    text: Theme.comand ? root.no-camera.to-uppercase() : root.no-camera;
                     color: Theme.text-secondary;
                     font-size: 20px;
+                    letter-spacing: Theme.tracking-wide;
+                    horizontal-alignment: Theme.comand
+                        ? TextHorizontalAlignment.center
+                        : TextHorizontalAlignment.left;
                 }
             }
         }

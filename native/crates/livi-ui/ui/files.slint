@@ -12,7 +12,7 @@ import { RowFrame, Chevron } from "settings/row.slint";
 export component FileBrowser inherits Rectangle {
     in property <int> focus-base;
     property <int> up: DabState.folder-up ? 1 : 0;
-    background: Theme.background;
+    background: Theme.backdrop;
     VerticalLayout {
         padding-left: Metrics.pad-x;
         padding-right: Metrics.pad-x;

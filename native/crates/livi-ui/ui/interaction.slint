@@ -27,7 +27,7 @@ export global InteractionState {
 }
 
 export component InteractionPage inherits Rectangle {
-    background: Theme.background;
+    background: Theme.backdrop;
     TouchArea {}
     flick := Flickable {
         content-width: self.width;
@@ -36,72 +36,106 @@ export component InteractionPage inherits Rectangle {
             width: flick.content-width;
             height: flick.content-height;
             alignment: center;
-            padding: 24px;
-            spacing: 16px;
-            Text {
-                text: InteractionState.title;
-                color: Theme.text-secondary;
-                font-size: 18px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            Text {
-                text: InteractionState.message;
-                color: Theme.text;
-                font-size: 26px;
-                font-weight: 500;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            if InteractionState.code != "": Text {
-                text: InteractionState.code;
-                height: 60px;
-                vertical-alignment: center;
-                color: Theme.primary;
-                font-size: 48px;
-                font-weight: 700;
-                letter-spacing: 4px;
-                horizontal-alignment: center;
-            }
-            if InteractionState.has-progress: HorizontalLayout {
-                alignment: center;
-                height: 4px;
-                Rectangle {
-                    width: min(root.width - 48px, 444px);
-                    height: 4px;
-                    background: Theme.primary.with-alpha(0.3);
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * InteractionState.progress;
-                        background: Theme.primary;
+            padding: 0px;
+            card := Rectangle {
+                width: min(parent.width - 48px, Theme.comand ? 760px : parent.width - 48px);
+                height: content.preferred-height;
+                border-radius: Theme.comand ? Theme.radius : 0px;
+                border-width: Theme.comand ? 1px : 0px;
+                border-color: Theme.rule;
+                background: Theme.comand ? Theme.panel : transparent;
+                drop-shadow-blur: Theme.comand ? 28px : 0px;
+                drop-shadow-color: Theme.panel-shadow;
+
+                content := VerticalLayout {
+                    width: parent.width;
+                    padding: Theme.comand ? 24px : 0px;
+                    spacing: 16px;
+                    Text {
+                        text: Theme.comand ? InteractionState.title.to-uppercase() : InteractionState.title;
+                        color: Theme.comand ? Theme.primary : Theme.text-secondary;
+                        font-size: 18px;
+                        letter-spacing: Theme.tracking-wide;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
-                }
-            }
-            if InteractionState.detail != "": Text {
-                text: InteractionState.detail;
-                color: Theme.text-secondary;
-                font-size: 15px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            if InteractionState.hint != "": Text {
-                text: InteractionState.hint;
-                color: InteractionState.alert ? #f44336 : Theme.text-secondary;
-                font-size: 15px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                alignment: center;
-                spacing: 16px;
-                padding-top: 16px;
-                height: 52px;
-                for c[i] in InteractionState.choices: RowButton {
-                    text: c.label;
-                    outlined: c.outlined;
-                    enabled: c.enabled;
-                    focused: c.focus-at >= 0 && Focus.main(c.focus-at);
-                    clicked => { InteractionState.choose(i); }
+                    Text {
+                        text: InteractionState.message;
+                        color: Theme.text;
+                        font-size: 26px;
+                        font-weight: Theme.comand ? 600 : 500;
+                        letter-spacing: Theme.tracking;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if InteractionState.code != "": Rectangle {
+                        width: Theme.comand ? min(parent.width - 48px, 440px) : parent.width;
+                        height: 60px;
+                        border-radius: Theme.comand ? Theme.radius : 0px;
+                        border-width: Theme.comand ? 1px : 0px;
+                        border-color: Theme.key-edge;
+                        background: Theme.comand ? Theme.key : transparent;
+                        Text {
+                            text: InteractionState.code;
+                            vertical-alignment: center;
+                            color: Theme.primary;
+                            font-size: 48px;
+                            font-weight: 700;
+                            letter-spacing: 4px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if InteractionState.has-progress: HorizontalLayout {
+                        alignment: center;
+                        height: Theme.comand ? 8px : 4px;
+                        Rectangle {
+                            width: min(parent.width - (Theme.comand ? 48px : 0px), 444px);
+                            height: parent.height;
+                            border-radius: Theme.comand ? 1px : 4px;
+                            border-width: Theme.comand ? 1px : 0px;
+                            border-color: Theme.rule;
+                            background: Theme.comand ? Theme.groove : Theme.primary.with-alpha(0.3);
+                            Rectangle {
+                                x: Theme.comand ? 1px : 0px;
+                                y: Theme.comand ? 1px : 0px;
+                                width: Theme.comand
+                                    ? max(0px, (parent.width - 2px) * InteractionState.progress)
+                                    : parent.width * InteractionState.progress;
+                                height: Theme.comand ? parent.height - 2px : parent.height;
+                                border-radius: Theme.comand ? 1px : 4px;
+                                background: Theme.comand ? Theme.key-lit : Theme.primary;
+                            }
+                        }
+                    }
+                    if InteractionState.detail != "": Text {
+                        text: InteractionState.detail;
+                        color: Theme.text-secondary;
+                        font-size: 15px;
+                        letter-spacing: Theme.tracking;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if InteractionState.hint != "": Text {
+                        text: InteractionState.hint;
+                        color: InteractionState.alert ? #f44336 : Theme.text-secondary;
+                        font-size: 15px;
+                        letter-spacing: Theme.tracking;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 16px;
+                        padding-top: 16px;
+                        height: 52px;
+                        for c[i] in InteractionState.choices: RowButton {
+                            text: c.label;
+                            outlined: c.outlined;
+                            enabled: c.enabled;
+                            focused: c.focus-at >= 0 && Focus.main(c.focus-at);
+                            clicked => { InteractionState.choose(i); }
+                        }
+                    }
                 }
             }
         }

@@ -18,10 +18,21 @@ component HeaderButton inherits Rectangle {
     callback clicked();
     width: root.size + 12px;
     height: root.size + 12px;
-    border-radius: self.height / 2;
-    border-width: root.focused ? 3px : 0;
-    border-color: Theme.primary;
-    background: root.on ? Theme.button-active : transparent;
+    border-radius: Theme.comand ? Theme.radius : self.height / 2;
+    border-width: Theme.comand ? 1px : root.focused ? 3px : 0;
+    border-color: Theme.comand
+        ? root.focused ? Theme.focus-color : root.on ? Theme.primary : Theme.key-edge
+        : Theme.primary;
+    background: Theme.comand
+        ? root.on || touch.pressed ? Theme.key-lit : Theme.key
+        : root.on ? Theme.button-active : transparent;
+    if Theme.comand: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: 1px;
+        background: root.on ? Theme.key-lit-edge : Theme.bevel-light;
+    }
     touch := TouchArea {
         clicked => { root.clicked(); }
     }
@@ -29,7 +40,9 @@ component HeaderButton inherits Rectangle {
         width: root.size * 0.8;
         height: root.size * 0.8;
         source: root.icon;
-        colorize: touch.has-hover || touch.pressed ? Theme.primary : Theme.text;
+        colorize: Theme.comand
+            ? root.on || root.focused || touch.has-hover || touch.pressed ? Theme.key-lit-text : Theme.text
+            : touch.has-hover || touch.pressed ? Theme.primary : Theme.text;
     }
 }
 
@@ -74,7 +87,7 @@ export component SourceHeader inherits Rectangle {
 }
 
 export component SourcePicker inherits Rectangle {
-    background: Theme.background;
+    background: Theme.backdrop;
     VerticalLayout {
         padding-left: Metrics.pad-x;
         padding-right: Metrics.pad-x;

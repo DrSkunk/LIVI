@@ -9,10 +9,12 @@ import { CruiseTag, Time } from "widgets.slint";
 
 component Plate inherits Rectangle {
     in property <length> u;
-    border-radius: 22 * u;
-    background: Theme.dark ? #0b1512d0 : #ffffffd8;
-    drop-shadow-blur: 18 * u;
-    drop-shadow-color: #00000040;
+    border-radius: Theme.comand ? 2 * u : 22 * u;
+    border-width: Theme.comand ? 1 * u : 0px;
+    border-color: Theme.rule;
+    background: Theme.comand ? Theme.panel : Theme.dark ? #0b1512d0 : #ffffffd8;
+    drop-shadow-blur: Theme.comand ? 24 * u : 18 * u;
+    drop-shadow-color: Theme.comand ? Theme.panel-shadow : #00000040;
 }
 
 component Bar inherits Rectangle {
@@ -23,8 +25,10 @@ component Bar inherits Rectangle {
     property <length> fill: self.width * clamp(root.ratio, 0, 1);
     property <length> red-from: root.mark > 0 ? self.width * clamp(root.mark, 0, 1) : self.width;
     height: 14 * u;
-    border-radius: self.height / 2;
-    background: Theme.text.with-alpha(0.18);
+    border-radius: Theme.comand ? 1 * u : self.height / 2;
+    border-width: Theme.comand ? 1 * u : 0px;
+    border-color: Theme.rule;
+    background: Theme.comand ? Theme.groove : Theme.text.with-alpha(0.18);
     animate fill { duration: 420ms; easing: ease-out; }
     if root.mark > 0: Rectangle {
         x: root.red-from;
