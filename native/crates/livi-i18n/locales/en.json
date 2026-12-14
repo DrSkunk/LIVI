@@ -41,6 +41,7 @@
     "wifiClientEnabled": "Enabled",
     "wifiNetworks": "Networks",
     "wifiNetworksFound": "{{count}} networks",
+    "wifiScan": "Scan",
     "wifiScanning": "Scanning",
     "wifiJoining": "Connecting",
     "wifiOpen": "Open",

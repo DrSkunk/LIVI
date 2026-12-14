@@ -41,6 +41,7 @@
     "wifiClientEnabled": "Aktiv",
     "wifiNetworks": "Netzwerke",
     "wifiNetworksFound": "{{count}} Netzwerke",
+    "wifiScan": "Suchen",
     "wifiScanning": "Suche läuft",
     "wifiJoining": "Verbinde",
     "wifiOpen": "Offen",
