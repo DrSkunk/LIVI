@@ -18,7 +18,9 @@ const DEPTH: usize = 6;
 const AUDIO: [&str; 10] = [
     "mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff",
 ];
-#[cfg(feature = "video-files")]
+#[cfg(all(feature = "video-files", livi_os))]
+const VIDEO: [&str; 4] = ["mp4", "m4v", "mkv", "mov"];
+#[cfg(all(feature = "video-files", not(livi_os)))]
 const VIDEO: [&str; 6] = ["mp4", "m4v", "mkv", "webm", "mov", "avi"];
 #[cfg(not(feature = "video-files"))]
 const VIDEO: [&str; 0] = [];
@@ -347,22 +349,35 @@ fn mounted() -> Vec<Found> {
             stamp: None,
             settling: false,
         })
-        .chain(
-            crate::removable::roots()
-                .into_iter()
-                .map(|(path, name)| Found {
-                    kind: VolumeKind::Removable,
-                    name,
-                    path,
-                    tracks: 0,
-                    stamp: None,
-                    settling: false,
-                }),
-        )
+        .chain(granted())
         .collect()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn granted() -> impl Iterator<Item = Found> {
+    crate::removable::roots()
+        .into_iter()
+        .map(|(path, name)| Found {
+            kind: VolumeKind::Removable,
+            name,
+            path,
+            tracks: 0,
+            stamp: None,
+            settling: false,
+        })
+}
+
+#[cfg(target_os = "ios")]
+fn mounted() -> Vec<Found> {
+    granted().collect()
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
 fn mounted() -> Vec<Found> {
     Vec::new()
 }
