@@ -38,13 +38,14 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::audio::spectrum;
 use crate::devices::{self, Devices, Seen};
-use crate::files::status_file::Activity;
 use crate::helper;
 use crate::hub::Hub;
+use crate::media::Activity;
 use crate::update::UpdateAsk;
 use crate::vehicle::aa_signals::AaSignals;
 use crate::vehicle::cp_signals::CpSignals;
 use hands_free::{Back, HandsFree, Io};
+use places::Place;
 use theme_catalog::ThemeId;
 
 pub use ap::ApEvent;
@@ -71,6 +72,7 @@ pub mod cp_radio;
 pub mod hands_free;
 mod input;
 pub mod nav_text;
+pub mod places;
 mod screens;
 mod sessions;
 mod state;
@@ -248,6 +250,7 @@ enum Key {
     KnobUp,
     KnobDown,
     Home,
+    Navigate(Place),
     CycleSession,
     ClusterLayout,
     ClusterContent,
@@ -270,6 +273,7 @@ impl Key {
         matches!(
             self,
             Key::Home
+                | Key::Navigate(_)
                 | Key::PlayPause
                 | Key::Play
                 | Key::Pause
@@ -295,7 +299,7 @@ impl Key {
     }
 }
 
-fn keys(b: &KeyBindings) -> [(&'static str, &String, Key); 39] {
+fn keys(b: &KeyBindings) -> [(&'static str, &String, Key); 41] {
     use telephony_button as t;
     [
         ("up", &b.up, Key::Up),
@@ -310,6 +314,12 @@ fn keys(b: &KeyBindings) -> [(&'static str, &String, Key); 39] {
         ("knobUp", &b.knob_up, Key::KnobUp),
         ("knobDown", &b.knob_down, Key::KnobDown),
         ("home", &b.home, Key::Home),
+        ("navigateHome", &b.navigate_home, Key::Navigate(Place::Home)),
+        (
+            "navigateDestination",
+            &b.navigate_destination,
+            Key::Navigate(Place::Destination),
+        ),
         ("cycleSession", &b.cycle_session, Key::CycleSession),
         ("clusterLayout", &b.cluster_layout, Key::ClusterLayout),
         ("clusterContent", &b.cluster_content, Key::ClusterContent),
@@ -404,7 +414,7 @@ fn knob(state: KnobState) -> StackCmd {
 
 fn aa_open(target: &str) -> Option<Command> {
     Some(match target.split([':', '/']).next().unwrap_or_default() {
-        "maps" | "comgooglemaps" | "waze" => Command::OpenNavigation,
+        "map" | "maps" | "comgooglemaps" | "waze" => Command::OpenNavigation,
         "nowplaying" | "music" | "podcasts" | "audiobooks" => Command::OpenMedia,
         "mobilephone" | "tel" => Command::OpenPhone,
         "radio" => Command::OpenRadio,
@@ -423,6 +433,7 @@ pub struct Drivers {
     pub themes: PathBuf,
     pub mfi_chip: PathBuf,
     pub ui_keys: broadcast::Sender<String>,
+    pub pages: broadcast::Sender<String>,
 }
 
 pub struct Projection {
@@ -467,6 +478,7 @@ pub struct Projection {
     themes: PathBuf,
     mfi_chip: PathBuf,
     ui_keys: broadcast::Sender<String>,
+    pages: broadcast::Sender<String>,
     theme_asked: String,
     theme_ready: (mpsc::UnboundedSender<Theme>, mpsc::UnboundedReceiver<Theme>),
     radio: Option<mpsc::UnboundedSender<crate::radio::RadioAsk>>,
@@ -530,6 +542,7 @@ pub struct UiAsks {
     pub commands_back: mpsc::UnboundedSender<UiCommand>,
     pub ap_ready: watch::Receiver<bool>,
     pub ui_keys: broadcast::Sender<String>,
+    pub pages: broadcast::Sender<String>,
     pub blur: Option<mpsc::UnboundedReceiver<livi_core_proto::message::Blur>>,
 }
 
@@ -551,6 +564,7 @@ pub struct UiSenders {
     pub router: Arc<crate::media::Router>,
     pub ap_ready: watch::Sender<bool>,
     pub ui_keys: broadcast::Sender<String>,
+    pub pages: broadcast::Sender<String>,
     pub blur: mpsc::UnboundedSender<livi_core_proto::message::Blur>,
 }
 
@@ -578,6 +592,7 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
     let router = Arc::new(crate::media::Router::default());
     let (ap_ready_tx, ap_ready_rx) = watch::channel(true);
     let ui_keys = broadcast::channel(8).0;
+    let pages = broadcast::channel(8).0;
     let (blur_tx, blur_rx) = mpsc::unbounded_channel();
     let feed = spectrum::Feed::new();
     (
@@ -599,6 +614,7 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
             router: router.clone(),
             ap_ready: ap_ready_tx,
             ui_keys: ui_keys.clone(),
+            pages: pages.clone(),
             blur: blur_tx,
         },
         UiAsks {
@@ -622,6 +638,7 @@ pub fn ui_channels(wants: PerScreen<Front>) -> (UiSenders, UiAsks, DongleAsks, U
             commands_back: commands_tx,
             ap_ready: ap_ready_rx,
             ui_keys,
+            pages,
             blur: Some(blur_rx),
         },
         DongleAsks {
@@ -653,6 +670,7 @@ impl Projection {
             themes,
             mfi_chip,
             ui_keys,
+            pages,
         } = drivers;
         let cp_signals = CpSignals::new(devices.helper.clone());
         let cfg = hub.config();
@@ -703,6 +721,7 @@ impl Projection {
             themes,
             mfi_chip,
             ui_keys,
+            pages,
             theme_asked: String::new(),
             theme_ready: mpsc::unbounded_channel(),
             radio: None,

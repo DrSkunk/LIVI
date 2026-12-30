@@ -97,9 +97,10 @@ export component Nav inherits Rectangle {
     in property <bool> asleep;
     callback select(Page);
 
-    property <length> clock-pair-width: root.clock.hour == "" && root.clock.minute == ""
+    property <bool> clock-shown: Ui.show-clock && !(root.clock.hour == "" && root.clock.minute == "");
+    property <length> clock-pair-width: !root.clock-shown
         ? 0px : max(clock-pair-probe.preferred-width, max(clock-hours.preferred-width, clock-minutes.preferred-width));
-    width: Ui.xs-icons ? Ui.nav-width : max(Ui.icon-size + 16px, Ui.show-clock ? clock-text.preferred-width : 0) + 2 * Ui.nav-pad + 1px;
+    width: Ui.xs-icons ? Ui.nav-width : max(Ui.icon-size + 16px, root.clock-shown ? clock-text.preferred-width : 0) + 2 * Ui.nav-pad + 1px;
     background: Theme.comand ? Theme.nav-fill : Theme.background;
     drop-shadow-blur: Theme.comand ? 25px : 0;
     drop-shadow-offset-x: root.right-hand ? -8px : 8px;
@@ -109,11 +110,10 @@ export component Nav inherits Rectangle {
 
     VerticalLayout {
         Rectangle {
-            visible: Ui.show-clock;
-            height: Ui.show-clock ? clock-text.preferred-height + 16px : 0;
+            visible: root.clock-shown;
+            height: root.clock-shown ? clock-text.preferred-height + 16px : 0;
             accessible-role: text;
-            accessible-label: root.clock.hour == "" && root.clock.minute == ""
-                ? "" : root.clock.hour + ":" + root.clock.minute;
+            accessible-label: root.clock-shown ? root.clock.hour + ":" + root.clock.minute : "";
             // 8 is among the widest digits in both bundled UI fonts.
             clock-pair-probe := ClockPart {
                 text: "88";

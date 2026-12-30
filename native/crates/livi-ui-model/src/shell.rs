@@ -5,18 +5,69 @@
 use livi_base::hex::rgb;
 use livi_core_proto::config::{ClockStyle, Config, HandDriveType, UiStyle};
 use livi_core_proto::signals::{self, Read, Snapshot};
+use livi_core_proto::state::Screen;
 use livi_core_proto::vss::paths as p;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Projection,
-    Dashboard,
     Media,
     Clock,
+    Dashboard,
     Camera,
     Games,
     MiniDsp,
     Settings,
+}
+
+pub const TABS: [Tab; 8] = [
+    Tab::Projection,
+    Tab::Media,
+    Tab::Clock,
+    Tab::Dashboard,
+    Tab::Camera,
+    Tab::Games,
+    Tab::MiniDsp,
+    Tab::Settings,
+];
+
+impl Tab {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Projection => "/",
+            Self::Media => "/media",
+            Self::Dashboard => "/dashboard",
+            Self::Clock => "/clock",
+            Self::Camera => "/camera",
+            Self::Games => "/games",
+            Self::MiniDsp => "/minidsp",
+            Self::Settings => "/settings",
+        }
+    }
+
+    pub fn shown(self, config: &Config, screen: Screen) -> bool {
+        let main = screen == Screen::Main;
+        // The sidebar toggles only trim the main screen's nav.
+        let side = |on: bool| !main || on;
+        let s = &config.sidebar_tabs;
+        match self {
+            Self::Projection => main && s.projection,
+            Self::Settings => main,
+            Self::Media => *config.media.get(screen) && side(s.media),
+            Self::Dashboard => *config.dashboard.get(screen) && side(s.telemetry),
+            Self::Camera => {
+                *config.camera.get(screen) && !config.camera_id.is_empty() && side(s.camera)
+            }
+            Self::Clock => main && s.clock,
+            Self::Games => main && config.games.enabled && s.games,
+            Self::MiniDsp => main && config.minidsp.enabled && s.minidsp,
+        }
+    }
+
+    fn holds(self, path: &str) -> bool {
+        path.strip_prefix(self.path())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,32 +101,18 @@ pub fn style(config: &Config) -> Style {
     }
 }
 
-pub fn tabs(config: &Config) -> Vec<Tab> {
-    let side = &config.sidebar_tabs;
-    let mut tabs = Vec::new();
-    if side.projection {
-        tabs.push(Tab::Projection);
+pub fn tabs(config: &Config, screen: Screen) -> Vec<Tab> {
+    TABS.into_iter()
+        .filter(|t| t.shown(config, screen))
+        .collect()
+}
+
+pub fn start_path<'a>(config: &Config, wanted: &'a str) -> &'a str {
+    if tabs(config, Screen::Main).iter().any(|t| t.holds(wanted)) {
+        wanted
+    } else {
+        Tab::Projection.path()
     }
-    if config.dashboard.main && side.telemetry {
-        tabs.push(Tab::Dashboard);
-    }
-    if config.media.main && side.media {
-        tabs.push(Tab::Media);
-    }
-    if side.clock {
-        tabs.push(Tab::Clock);
-    }
-    if config.camera.main && !config.camera_id.is_empty() && side.camera {
-        tabs.push(Tab::Camera);
-    }
-    if config.games.enabled && side.games {
-        tabs.push(Tab::Games);
-    }
-    if config.minidsp.enabled && side.minidsp {
-        tabs.push(Tab::MiniDsp);
-    }
-    tabs.push(Tab::Settings);
-    tabs
 }
 
 pub const MIN_UI_HEIGHT: f32 = 292.0;
@@ -133,7 +170,7 @@ pub fn look_at(config: &Config, values: &Snapshot) -> Look {
     };
     let positive = |v: u32, fallback: i32| if v > 0 { v as i32 } else { fallback };
     Look {
-        tabs: tabs(config),
+        tabs: tabs(config, Screen::Main),
         right_hand: config.hand == HandDriveType::Rhd,
         dark,
         primary: if night {
@@ -197,18 +234,18 @@ mod tests {
     fn tabs_follow_the_config() {
         let mut config = plain();
         assert_eq!(
-            tabs(&config),
+            tabs(&config, Screen::Main),
             vec![Tab::Projection, Tab::Media, Tab::Clock, Tab::Settings]
         );
         config.dashboard.main = true;
         config.camera_id = "cam0".into();
         assert_eq!(
-            tabs(&config),
+            tabs(&config, Screen::Main),
             vec![
                 Tab::Projection,
-                Tab::Dashboard,
                 Tab::Media,
                 Tab::Clock,
+                Tab::Dashboard,
                 Tab::Camera,
                 Tab::Settings
             ]
@@ -217,7 +254,7 @@ mod tests {
         config.games.enabled = true;
         config.minidsp.enabled = true;
         assert_eq!(
-            tabs(&config),
+            tabs(&config, Screen::Main),
             vec![
                 Tab::Projection,
                 Tab::Media,
@@ -237,7 +274,35 @@ mod tests {
         config.sidebar_tabs.telemetry = false;
         config.sidebar_tabs.media = false;
         config.sidebar_tabs.clock = false;
-        assert_eq!(tabs(&config), vec![Tab::Settings]);
+        assert_eq!(tabs(&config, Screen::Main), vec![Tab::Settings]);
+    }
+
+    #[test]
+    fn the_other_screens_show_only_what_is_routed_there() {
+        let mut config = defaults();
+        config.media.aux = true;
+        config.dashboard.aux = false;
+        config.camera.aux = true;
+        config.camera_id.clear();
+        assert_eq!(tabs(&config, Screen::Aux), vec![Tab::Media]);
+        config.dashboard.aux = true;
+        config.camera_id = "cam0".into();
+        assert_eq!(
+            tabs(&config, Screen::Aux),
+            vec![Tab::Media, Tab::Dashboard, Tab::Camera]
+        );
+    }
+
+    #[test]
+    fn a_start_page_without_its_tab_falls_back_home() {
+        let mut config = defaults();
+        config.media.main = true;
+        config.dashboard.main = false;
+        assert_eq!(start_path(&config, "/media/cd"), "/media/cd");
+        assert_eq!(start_path(&config, "/"), "/");
+        assert_eq!(start_path(&config, "/dashboard"), "/");
+        config.media.main = false;
+        assert_eq!(start_path(&config, "/media/cd"), "/");
     }
 
     #[test]

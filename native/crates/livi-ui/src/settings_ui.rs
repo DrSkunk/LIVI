@@ -20,7 +20,7 @@ use livi_ui_model::settings::custom::{Watch, set_binding};
 use livi_ui_model::settings::node::{CustomPage, Radio};
 use livi_ui_model::settings::schema;
 use livi_ui_model::settings::view::{
-    Change, Dialog, Facts, Local, Presence, Row, RowKind as ModelRowKind, Screen, Settings,
+    Change, Dialog, Facts, Health, Local, Presence, Row, RowKind as ModelRowKind, Screen, Settings,
     number_text, typed_number,
 };
 use serde_json::Value;
@@ -165,6 +165,10 @@ fn picked(wanted: Wanted, path: &std::path::Path) -> Vec<Change> {
                 Vec::new()
             }
         },
+        Wanted::ColorProfile(screen) => vec![Change::Act(Action::ImportColorProfile {
+            screen,
+            path: path.to_string_lossy().into_owned(),
+        })],
         Wanted::Certificate => mfi(MfiFile::Certificate),
         Wanted::Identity => mfi(MfiFile::Identity),
     }
@@ -310,6 +314,7 @@ pub fn wire(ui: &AppWindow, client: &Client, lang: &str) {
                         (Vec::new(), false)
                     });
                 }
+                Some(Local::Copy(text)) => crate::copy(&text),
                 Some(Local::Back) => act(&weak, &client, |_, _| (Vec::new(), true)),
                 Some(Local::Confirm(ask)) => {
                     if let Some(ui) = weak.upgrade() {
@@ -761,15 +766,11 @@ fn open_join(weak: &Weak<AppWindow>, client: &Client, join: Join) {
 }
 
 fn facts() -> Facts {
-    let years = match option_env!("LIVI_BUILD_DATE").and_then(|d| d.get(..4)) {
-        Some(y) if y > "2025" => format!("2025–{y}"),
-        _ => "2025".into(),
-    };
     Facts {
         name: env!("CARGO_PKG_DESCRIPTION").into(),
         homepage: env!("CARGO_PKG_HOMEPAGE").into(),
         source: "https://github.com/DrSkunk/LIVI".into(),
-        copyright: format!("© {years} Lasse Heitgres"),
+        copyright: concat!("© ", env!("CARGO_PKG_AUTHORS")).into(),
         license: env!("CARGO_PKG_LICENSE").into(),
         version: env!("CARGO_PKG_VERSION").into(),
         sha: option_env!("LIVI_BUILD_SHA").unwrap_or("dev").into(),

@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use livi_core_proto::picture::Picture;
 use livi_core_proto::state::{FmStation, State};
 
 use crate::settings::color::{Hsl, from_hsl};
@@ -182,7 +183,7 @@ pub struct Station {
     pub label: String,
     pub favorite: bool,
     pub tuned: bool,
-    pub logo: Option<String>,
+    pub logo: Option<Picture>,
     pub initials: String,
     pub badge: [u8; 3],
 }
@@ -199,8 +200,8 @@ pub struct Radio {
     pub signal_bars: u8,
     pub tuned: Option<u32>,
     pub tuned_favorite: bool,
-    pub tuned_logo: Option<String>,
-    pub slide: Option<String>,
+    pub tuned_logo: Option<Picture>,
+    pub slide: Option<Picture>,
     pub tuned_initials: String,
     pub tuned_badge: [u8; 3],
     pub stations: Vec<Station>,
@@ -353,6 +354,7 @@ pub fn fm(state: &State) -> Radio {
         out.ensemble = format!("{} MHz", mhz(khz));
         out.stereo = out.active && f.signal.stereo;
         out.tuned_favorite = listed.is_some_and(|st| st.favorite);
+        out.tuned_logo = f.logo(khz).cloned();
     }
     let shown = name.or_else(|| tuned.map(mhz));
     out.tuned_initials = shown.as_deref().map_or("FM".into(), fm_initials);
@@ -370,7 +372,7 @@ pub fn fm(state: &State) -> Radio {
                 number: i + 1,
                 favorite: st.favorite,
                 tuned: Some(khz) == tuned,
-                logo: None,
+                logo: st.logo.clone(),
                 initials: fm_initials(&label),
                 badge: badge(&label),
                 label,

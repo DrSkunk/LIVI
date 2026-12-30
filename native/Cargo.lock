@@ -2059,23 +2059,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "fontconfig-parser"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
-dependencies = [
- "roxmltree",
-]
-
-[[package]]
 name = "fontdb"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
 dependencies = [
- "fontconfig-parser",
  "log",
- "memmap2",
  "slotmap",
  "tinyvec",
 ]
@@ -3378,15 +3367,15 @@ dependencies = [
 
 [[package]]
 name = "iap2-csm"
-version = "11.0.0"
+version = "11.1.1"
 
 [[package]]
 name = "iap2-link"
-version = "11.0.0"
+version = "11.1.1"
 
 [[package]]
 name = "iap2-mfi"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "libc 1.0.0-alpha.5",
@@ -3398,14 +3387,14 @@ dependencies = [
 
 [[package]]
 name = "iap2-usbmux"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-base",
  "livi-netstack",
  "livi-session-io",
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3413,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "iap2-wired"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "iap2-usbmux",
@@ -3715,7 +3704,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "imx6ul-uboot"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "aes 0.9.4",
  "flate2",
@@ -4050,6 +4039,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcms2"
+version = "6.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "678106a51fa289d2c059f8594a7b980b4f3ac396c22d60094587dad7ab952f41"
+dependencies = [
+ "bytemuck",
+ "foreign-types 0.5.0",
+ "lcms2-sys",
+]
+
+[[package]]
+name = "lcms2-sys"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a0fc4c537f27eb6fd5497862c47072f731c96fc914eba9f63f385240d5978b3"
+dependencies = [
+ "cc",
+ "dunce",
+ "libc 0.2.191",
+ "pkg-config",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4177,16 +4189,15 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "livi-aa"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-aa-proto",
+ "livi-aoap",
  "livi-cfg",
  "livi-netstack",
  "livi-output-proto",
  "livi-session-io",
  "livi-wifi",
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
  "prost",
  "rustls",
  "serde_json",
@@ -4196,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "livi-aa-proto"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -4205,7 +4216,7 @@ dependencies = [
 
 [[package]]
 name = "livi-aa-stack"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-aa-proto",
  "livi-base",
@@ -4220,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "livi-aaudio"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "gstreamer",
  "gstreamer-audio",
@@ -4230,7 +4241,7 @@ dependencies = [
 
 [[package]]
 name = "livi-android"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "jni 0.22.4",
  "libc 1.0.0-alpha.5",
@@ -4246,13 +4257,25 @@ dependencies = [
  "livi-ui-model",
  "livi-video-player",
  "livi-video-view",
+ "livi-wifi",
  "slint",
  "tokio",
 ]
 
 [[package]]
+name = "livi-aoap"
+version = "11.1.1"
+dependencies = [
+ "livi-cfg",
+ "livi-session-io",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
+ "tokio",
+]
+
+[[package]]
 name = "livi-audio"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -4267,14 +4290,15 @@ dependencies = [
 
 [[package]]
 name = "livi-base"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
+ "rustix 1.1.6",
 ]
 
 [[package]]
 name = "livi-bt-host"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-base",
  "livi-net",
@@ -4284,16 +4308,15 @@ dependencies = [
 
 [[package]]
 name = "livi-cfg"
-version = "11.0.0"
+version = "11.1.1"
 
 [[package]]
 name = "livi-compositor"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "ab_glyph",
  "calloop-wayland-source 0.4.2",
  "env_logger",
- "fontdb",
  "livi-output-proto",
  "log",
  "nix 0.32.0",
@@ -4305,16 +4328,19 @@ dependencies = [
 
 [[package]]
 name = "livi-core"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
  "axum-server",
  "base64 0.23.1",
  "flate2",
+ "futures-util",
  "iap2-mfi",
+ "imagesize",
  "jiff",
  "jsonwebtoken",
+ "lcms2",
  "libc 1.0.0-alpha.5",
  "livi-aa-stack",
  "livi-aaudio",
@@ -4328,6 +4354,7 @@ dependencies = [
  "livi-i18n",
  "livi-kuksa",
  "livi-link-host",
+ "livi-mdns",
  "livi-media",
  "livi-net",
  "livi-netstack",
@@ -4336,10 +4363,12 @@ dependencies = [
  "livi-rtlsdr",
  "livi-session-io",
  "livi-ui-model",
+ "livi-web",
  "livi-wifi",
  "plist",
  "rcgen",
  "reqwest",
+ "roxmltree",
  "rustls",
  "rustls-webpki",
  "serde",
@@ -4353,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "livi-core-client"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-core-proto",
@@ -4362,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "livi-core-proto"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "livi-base",
@@ -4373,7 +4402,7 @@ dependencies = [
 
 [[package]]
 name = "livi-cp"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "foreign-types 0.3.2",
@@ -4402,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "livi-crypto"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "aes 0.9.4",
  "aws-lc-rs",
@@ -4411,21 +4440,21 @@ dependencies = [
 
 [[package]]
 name = "livi-dab"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "rustfft",
 ]
 
 [[package]]
 name = "livi-fm"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-dab",
 ]
 
 [[package]]
 name = "livi-helper"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "iap2-link",
  "iap2-mfi",
@@ -4448,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "livi-helper-stack"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "iap2-csm",
@@ -4470,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "livi-helperd"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-core-proto",
@@ -4485,21 +4514,21 @@ dependencies = [
 
 [[package]]
 name = "livi-hfp"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
 ]
 
 [[package]]
 name = "livi-i18n"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "livi-ios"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -4527,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "livi-kuksa"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-core-proto",
  "prost",
@@ -4543,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "livi-link-ap"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-base",
  "livi-link-hci",
@@ -4552,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "livi-link-hci"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-base",
@@ -4561,25 +4590,26 @@ dependencies = [
 
 [[package]]
 name = "livi-link-host"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "iap2-usbmux",
  "libc 1.0.0-alpha.5",
  "livi-base",
  "livi-cfg",
+ "livi-mdns",
  "livi-net",
  "livi-netstack",
  "livi-session-io",
  "livi-wifi",
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "livi-link-provision"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "backhand",
  "imx6ul-uboot",
@@ -4594,18 +4624,18 @@ dependencies = [
 
 [[package]]
 name = "livi-link-provision-cli"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-link-host",
  "livi-link-provision",
  "livi-session-io",
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nusb 0.2.11",
  "tokio",
 ]
 
 [[package]]
 name = "livi-mdns"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-netstack",
@@ -4614,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "livi-media"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-base",
  "livi-core-proto",
@@ -4624,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "livi-net"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-base",
@@ -4633,7 +4663,7 @@ dependencies = [
 
 [[package]]
 name = "livi-netstack"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "smoltcp",
@@ -4643,7 +4673,7 @@ dependencies = [
 
 [[package]]
 name = "livi-os"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-core",
  "livi-helperd",
@@ -4654,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "livi-output"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "glib",
  "glib-unix",
@@ -4673,30 +4703,30 @@ dependencies = [
 
 [[package]]
 name = "livi-output-proto"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-base",
 ]
 
 [[package]]
 name = "livi-raon"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
 ]
 
 [[package]]
 name = "livi-rtlsdr"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
 ]
 
 [[package]]
 name = "livi-screen-stream"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "glib",
  "glib-unix",
@@ -4707,13 +4737,13 @@ dependencies = [
 
 [[package]]
 name = "livi-session-io"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "futures-util",
  "livi-base",
  "livi-cfg",
- "nusb 0.2.9 (registry+https://github.com/rust-lang/crates.io-index)",
- "nusb 0.2.9 (git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235)",
+ "nusb 0.2.11",
+ "nusb 0.2.9",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -4722,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "livi-ui"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "base64 0.23.1",
  "fontique",
@@ -4746,7 +4776,7 @@ dependencies = [
 
 [[package]]
 name = "livi-ui-model"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-base",
  "livi-core-proto",
@@ -4756,14 +4786,14 @@ dependencies = [
 
 [[package]]
 name = "livi-video"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "livi-output-proto",
 ]
 
 [[package]]
 name = "livi-video-player"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "drm 0.15.0",
  "gstreamer",
@@ -4778,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "livi-video-view"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "cc",
  "livi-cfg",
@@ -4789,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "livi-web"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "livi-base",
@@ -4800,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "livi-wifi"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "libc 1.0.0-alpha.5",
  "thiserror 2.0.21",
@@ -4808,19 +4838,22 @@ dependencies = [
 
 [[package]]
 name = "livid"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "drm 0.15.0",
  "iap2-mfi",
- "imx6ul-uboot",
+ "iap2-usbmux",
  "libc 1.0.0-alpha.5",
+ "livi-aoap",
  "livi-base",
  "livi-link-ap",
  "livi-link-hci",
  "livi-mdns",
  "livi-net",
+ "livi-session-io",
  "livi-web",
  "png",
+ "tokio",
 ]
 
 [[package]]
@@ -5055,13 +5088,6 @@ dependencies = [
  "libc 0.2.191",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mkbootimg-v821b"
-version = "11.0.0"
-dependencies = [
- "flate2",
 ]
 
 [[package]]
@@ -5359,29 +5385,6 @@ dependencies = [
 [[package]]
 name = "nusb"
 version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1de8b6d15f559f50760dad6c1b56fde4041f99dc96a08e55c2b41f44c7417ad9"
-dependencies = [
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "futures-core",
- "io-kit-sys",
- "js-sys",
- "linux-raw-sys 0.12.1",
- "log",
- "once_cell",
- "rustix 1.1.6",
- "slab",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nusb"
-version = "0.2.9"
 source = "git+https://github.com/f-io/nusb?rev=10895e1a7c762498324cb1c36a4b67cf60083235#10895e1a7c762498324cb1c36a4b67cf60083235"
 dependencies = [
  "core-foundation 0.10.1",
@@ -5401,6 +5404,29 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nusb"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2df4e0fe9f44010e2093d0f235c57d2158a0a0992f04bb84994f4f67059c3159"
+dependencies = [
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "futures-core",
+ "io-kit-sys",
+ "js-sys",
+ "linux-raw-sys 0.12.1",
+ "log",
+ "once_cell",
+ "rustix 1.1.6",
+ "slab",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6904,9 +6930,9 @@ dependencies = [
 
 [[package]]
 name = "roxmltree"
-version = "0.21.2"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
@@ -9896,7 +9922,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "11.0.0"
+version = "11.1.1"
 dependencies = [
  "serde_json",
 ]

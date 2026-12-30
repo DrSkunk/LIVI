@@ -47,13 +47,16 @@ pub enum Shown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
     NotLinux,
+    HasShell,
     Never,
     Matches(&'static [(&'static str, &'static [&'static str])]),
     DisplaysSettable,
     DisplaysNotSettable,
     /// LIVI OS without its network helper, or not LIVI OS at all.
     NoNetwork,
+    NoColorProfiles,
     MfiOnBoard,
+    NoHostBluetooth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,7 @@ pub enum OptionSource {
     BtAdapters,
     DabGains,
     Cameras,
+    StartPages,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,11 +117,15 @@ pub struct Choice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomPage {
     About,
+    ApiToken,
     AudioInfo,
+    BtDevices,
     CarReadings,
     Obd2Info,
-    ColorCalibration,
-    ContrastGammaCalibration,
+    CarService,
+    ColorCalibration(Screen),
+    ColorProfile(Screen),
+    ContrastGammaCalibration(Screen),
     DabReceiver,
     DabStations,
     DashboardLayouts,
@@ -125,7 +133,6 @@ pub enum CustomPage {
     EqFilter,
     EqFilterCurve,
     EqFilters,
-    EqFiltersCurve,
     EqProfile,
     EqProfiles,
     FmReceiver,

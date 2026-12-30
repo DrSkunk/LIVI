@@ -112,6 +112,7 @@ impl Rig {
             library: Default::default(),
             interaction: None,
             cameras: Vec::new(),
+            api_token: None,
             mfi: Default::default(),
             minidsp: Default::default(),
             network: Default::default(),
@@ -143,6 +144,7 @@ impl Rig {
             themes: dir.0.join("themes"),
             mfi_chip: dir.0.join("mfi-chip.json"),
             ui_keys: tokio::sync::broadcast::channel(8).0,
+            pages: tokio::sync::broadcast::channel(8).0,
         };
         let p = Projection::new(
             hub.clone(),
@@ -923,6 +925,43 @@ async fn a_named_home_behind_livi_opens_the_projection_in_the_ui() {
     rig.p.press_named("home");
     assert_eq!(keys.try_recv().ok().as_deref(), Some("home"));
     assert!(rig.drain().is_empty());
+}
+
+#[tokio::test]
+async fn the_home_key_opens_the_route_in_front_once_an_address_is_set() {
+    let mut rig = Rig::new();
+    rig.connect(1, true);
+    let mut pages = rig.p.pages.subscribe();
+    rig.want(Front::Livi);
+    rig.drain();
+    rig.p.press_named("navigateHome");
+    assert!(pages.try_recv().is_err());
+    assert!(rig.drain().is_empty());
+    rig.hub
+        .update(|s| s.config.home_address.street = "Markt 1, Bremen".into());
+    rig.p.press_named("navigateHome");
+    assert_eq!(pages.try_recv().ok().as_deref(), Some("/projection"));
+    let url = "https://maps.apple.com/directions?destination=Markt%201%2C%20Bremen&mode=driving";
+    assert_eq!(rig.drain(), [stack(1, StackCmd::RequestUi(url.into()))]);
+}
+
+#[tokio::test]
+async fn the_home_key_hands_android_auto_the_address() {
+    let mut rig = Rig::new();
+    rig.aa_connect(5, true);
+    rig.aa_drain();
+    rig.p.press_named("navigateHome");
+    assert!(rig.aa_drain().is_empty());
+    rig.hub
+        .update(|s| s.config.home_address.street = "Markt 1".into());
+    rig.p.press_named("navigateHome");
+    assert_eq!(
+        rig.aa_drain(),
+        [
+            command(5, Command::OpenNavigation),
+            aa(5, SessionCmd::Navigate("geo:0,0?q=Markt%201".into()))
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1849,7 +1888,7 @@ async fn android_auto_media_and_guidance_reach_the_state_of_the_phone_in_front()
 }
 
 #[tokio::test]
-async fn what_the_phone_in_front_plays_reaches_the_status_file() {
+async fn what_the_phone_in_front_plays_is_known() {
     let mut rig = Rig::new();
     let (tx, seen) = watch::channel(Activity::default());
     rig.p.activity = Some(tx);
@@ -2371,6 +2410,25 @@ async fn a_local_video_waits_for_park_and_shows_its_playback() {
     assert_eq!(now(&rig), (false, Some(4000.0)));
     rig.p.on_local_video(None);
     assert_eq!(now(&rig), (false, None));
+}
+
+#[tokio::test]
+async fn a_local_video_stays_off_the_projection() {
+    let mut rig = Rig::new();
+    let now = |rig: &Rig| {
+        let s = rig.hub.watch().borrow().clone();
+        (s.sessions.held, s.video_playback.is_some())
+    };
+    let cfg = rig.p.config_seen.clone();
+    let driving = json!({ GEAR: 127 }).as_object().cloned().unwrap();
+    rig.p.on_state(cfg, driving);
+    rig.connect(1, true);
+    rig.p.on_local_video(Some(VideoPlayback::default()));
+    rig.want(Front::Projection);
+    assert_eq!(rig.front(), Front::Projection);
+    assert_eq!(now(&rig), (false, false));
+    rig.want(Front::Livi);
+    assert_eq!(now(&rig), (true, true));
 }
 
 #[tokio::test]

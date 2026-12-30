@@ -11,9 +11,10 @@ use livi_core_proto::input::Input;
 use livi_core_proto::message::{Action, MediaControl};
 use livi_ui_model::keys::{
     Context, Focused, HELD_GAP, MirrorKey, Outcome, Zone, bound_to, code_for, decide, held_factor,
-    released, resolve,
+    released, resolve, steers,
 };
 use livi_ui_model::media::{Pressed, pressed};
+use livi_ui_model::settings::view::row_step;
 #[cfg(winit)]
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model};
@@ -23,7 +24,7 @@ use crate::{
     MiniDspState, Page, PhoneState, RowKind, ScreenKind, SettingsState,
 };
 
-const SEEK_STEP_MS: f32 = 15_000.0;
+pub(crate) const SEEK_STEP_MS: f32 = 15_000.0;
 const LEVEL_STEP: f32 = 0.01;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +59,7 @@ enum Target {
     SourceBack,
     Eject,
     Browse,
+    StationList,
     FolderUp,
     File(usize),
     Shuffle,
@@ -96,25 +98,16 @@ fn settings_targets(s: &SettingsState) -> Vec<Target> {
     match s.get_kind() {
         ScreenKind::List => {
             let rows = s.get_rows();
-            for (i, r) in rows.iter().enumerate() {
-                match r.kind {
-                    RowKind::Info | RowKind::Progress | RowKind::Curve => {}
-                    RowKind::Item => {
-                        out.extend((0..r.tools.row_count()).map(|j| Target::Tool(i, j)))
-                    }
-                    RowKind::Device => {
-                        if r.enabled {
-                            out.push(Target::Row(i, RowKind::Device));
-                        }
-                        out.extend((0..r.tools.row_count()).map(|j| Target::Tool(i, j)))
-                    }
-                    RowKind::Pick => {
-                        out.push(Target::Row(i, RowKind::Pick));
-                        out.extend((0..r.tools.row_count()).map(|j| Target::Tool(i, j)))
-                    }
-                    kind => out.push(Target::Row(i, kind)),
-                }
-            }
+            let stops = s.get_focus_rows();
+            out.extend(stops.iter().enumerate().filter_map(|(at, i)| {
+                let r = rows.row_data(i as usize)?;
+                let stop = at as i32 - r.focus_at;
+                Some(if r.tool_offset >= 0 && stop >= r.tool_offset {
+                    Target::Tool(i as usize, (stop - r.tool_offset) as usize)
+                } else {
+                    Target::Row(i as usize, r.kind)
+                })
+            }));
         }
         ScreenKind::Select => out.extend((0..s.get_picks().row_count()).map(Target::Pick)),
         ScreenKind::Number => out.extend([Target::NumberMinus, Target::Number, Target::NumberPlus]),
@@ -177,6 +170,7 @@ fn targets(ui: &AppWindow) -> Vec<Target> {
                 }
             }
             if d.get_receiver() && matches!(view, MediaSource::Dab | MediaSource::Fm) {
+                out.push(Target::StationList);
                 if d.get_art_shown() {
                     out.extend([Target::Artwork, Target::Favorite]);
                 }
@@ -256,9 +250,54 @@ fn kind(t: Target) -> Focused {
     }
 }
 
-fn first_index(list: &[Target]) -> i32 {
+fn usable(ui: &AppWindow, t: Target) -> bool {
+    let row = |i: usize| ui.global::<SettingsState>().get_rows().row_data(i);
+    match t {
+        Target::Row(i, _) => row(i).is_some_and(|r| r.enabled),
+        Target::Tool(i, j) => row(i)
+            .and_then(|r| r.tools.row_data(j))
+            .is_some_and(|t| t.enabled),
+        _ => true,
+    }
+}
+
+fn along(ui: &AppWindow, list: &[Target], at: i32, by: i32) -> i32 {
+    let mut next = at + by;
+    while let Some(t) = usize::try_from(next).ok().and_then(|i| list.get(i)) {
+        if usable(ui, *t) {
+            return next;
+        }
+        next += by;
+    }
+    at
+}
+
+fn beside(ui: &AppWindow, at: i32, by: i32) -> i32 {
+    let s = ui.global::<SettingsState>();
+    let base = s.get_focus_base();
+    if ui.get_page() != Page::Settings || s.get_kind() != ScreenKind::List || at < base {
+        return along(ui, &targets(ui), at, by);
+    }
+    let stops: Vec<(i32, bool)> = settings_targets(&s)
+        .into_iter()
+        .skip(base as usize)
+        .map(|t| match t {
+            Target::Row(i, _) | Target::Tool(i, _) => (i as i32, usable(ui, t)),
+            _ => (-1, false),
+        })
+        .collect();
+    match row_step(&stops, (at - base) as usize, by) {
+        Some(next) => base + next as i32,
+        None if by < 0 && base > 0 => base - 1,
+        None => at,
+    }
+}
+
+fn first_index(ui: &AppWindow, list: &[Target]) -> i32 {
     list.iter()
-        .position(|t| !matches!(t, Target::Back | Target::Apply | Target::NumberMinus))
+        .position(|t| {
+            !matches!(t, Target::Back | Target::Apply | Target::NumberMinus) && usable(ui, *t)
+        })
         .or(if list.is_empty() { None } else { Some(0) })
         .map_or(0, |i| i as i32)
 }
@@ -279,7 +318,7 @@ fn enter_main(ui: &AppWindow) {
         return;
     }
     f.set_editing(false);
-    f.set_main_index(first_index(&list));
+    f.set_main_index(first_index(ui, &list));
     f.set_zone(FocusZone::Main);
 }
 
@@ -300,11 +339,11 @@ fn settle_after_settings_move(ui: &AppWindow, opened: bool, from: i32) {
     let list = targets(ui);
     let index = if opened {
         TRAIL.with_borrow_mut(|t| t.push(from));
-        first_index(&list)
+        first_index(ui, &list)
     } else {
         TRAIL
             .with_borrow_mut(|t| t.pop())
-            .unwrap_or_else(|| first_index(&list))
+            .unwrap_or_else(|| first_index(ui, &list))
     };
     f.set_main_index(index.clamp(0, list.len().saturating_sub(1) as i32));
 }
@@ -337,7 +376,11 @@ fn activate(ui: &AppWindow, target: Target) {
                     }
                 }
                 RowKind::KeyBinding => s.invoke_capture(i as i32),
-                RowKind::Slider | RowKind::Devices => {}
+                RowKind::Slider
+                | RowKind::Devices
+                | RowKind::Info
+                | RowKind::Item
+                | RowKind::Gauge => {}
                 _ => {
                     let depth = crate::settings_ui::depth();
                     s.invoke_open(node);
@@ -373,6 +416,11 @@ fn activate(ui: &AppWindow, target: Target) {
         Target::SourceBack => d.invoke_to_picker(),
         Target::Eject => d.invoke_cd_eject(),
         Target::Browse => d.invoke_files_browse(),
+        Target::StationList => {
+            d.invoke_station_list();
+            TRAIL.with_borrow_mut(Vec::clear);
+            enter_main(ui);
+        }
         Target::FolderUp => d.invoke_files_up(),
         Target::File(i) => d.invoke_files_open(i as i32),
         Target::Shuffle => d.invoke_track_shuffle_toggle(),
@@ -446,19 +494,21 @@ fn adjust(ui: &AppWindow, target: Target, delta: i32) {
             s.invoke_number_set(v);
         }
         Target::DspSlider(bass) => ui.global::<MiniDspState>().invoke_nudge(bass, delta),
-        Target::Progress => {
-            let m = ui.global::<DabState>();
-            let (total, elapsed) = if matches!(m.get_view(), MediaSource::Cd | MediaSource::Files) {
-                (m.get_track_total_ms(), m.get_track_elapsed_ms())
-            } else {
-                (ui.get_total_ms(), ui.get_elapsed_ms())
-            };
-            if total > 0.0 {
-                let at = (elapsed + d * SEEK_STEP_MS).clamp(0.0, total);
-                ui.invoke_seek(at / total);
-            }
-        }
+        Target::Progress => seek_step(ui, d),
         _ => {}
+    }
+}
+
+pub(crate) fn seek_step(ui: &AppWindow, d: f32) {
+    let m = ui.global::<DabState>();
+    let (total, elapsed) = if matches!(m.get_view(), MediaSource::Cd | MediaSource::Files) {
+        (m.get_track_total_ms(), m.get_track_elapsed_ms())
+    } else {
+        (ui.get_total_ms(), ui.get_elapsed_ms())
+    };
+    if total > 0.0 {
+        let at = (elapsed + d * SEEK_STEP_MS).clamp(0.0, total);
+        ui.invoke_seek(at / total);
     }
 }
 
@@ -512,10 +562,15 @@ fn apply(ui: &AppWindow, client: &Client, code: &str, outcome: Outcome) -> bool 
         Outcome::NavOpen { enter_main } => open_tab(ui, enter_main),
         Outcome::EnterMain => enter_main(ui),
         Outcome::ToNav => to_nav(ui),
-        Outcome::MainStep(d) => {
+        Outcome::MainStep(d) | Outcome::RowStep(d) => {
             if !list.is_empty() {
                 f.set_editing(false);
-                f.set_main_index((f.get_main_index() + d).clamp(0, list.len() as i32 - 1));
+                let at = f.get_main_index();
+                let next = match outcome {
+                    Outcome::RowStep(_) => beside(ui, at, d),
+                    _ => along(ui, &list, at, d),
+                };
+                f.set_main_index(next.clamp(0, list.len() as i32 - 1));
             }
         }
         Outcome::Activate => {
@@ -577,7 +632,8 @@ fn context(ui: &AppWindow, repeat: bool) -> Context {
         first: if page == Page::Dashboard {
             ui.global::<DashState>().get_page_index() <= 0
         } else {
-            f.get_main_index() <= 0
+            let at = f.get_main_index();
+            along(ui, &list, at, -1) == at
         },
         repeat,
         keyboard: crate::keyboard_ui::open(),
@@ -608,6 +664,9 @@ pub fn key(
         && let Some((which, control)) = unbound_media(code)
     {
         crate::media_ui::act(ui, client, which, control);
+        return true;
+    }
+    if down && video_steered(ui, code, &config, repeat) {
         return true;
     }
     if down && crate::video_ui::mirror_on_screen(ui) {
@@ -644,6 +703,9 @@ pub fn from_core(ui: &AppWindow, client: &Client, name: &str) {
     if crate::settings_ui::capturing() {
         return;
     }
+    if video_steered(ui, &code, &config, false) {
+        return;
+    }
     KEY_REPEAT.set(false);
     let outcome = decide(&code, context(ui, false), &config);
     if matches!(outcome, Outcome::ToCore(_)) {
@@ -652,6 +714,14 @@ pub fn from_core(ui: &AppWindow, client: &Client, name: &str) {
     if !apply(ui, client, &code, outcome) {
         type_key(ui, &code);
     }
+}
+
+fn video_steered(ui: &AppWindow, code: &str, config: &serde_json::Value, repeat: bool) -> bool {
+    let steered = crate::video_ui::controls_on_screen(ui) && steers(code, config);
+    if steered {
+        crate::video_ui::steer(ui, code, config, repeat);
+    }
+    steered
 }
 
 fn unbound_media(code: &str) -> Option<(Pressed, MediaControl)> {
@@ -700,6 +770,7 @@ fn pressed_as(code: &str, typed: Option<&str>, down: bool, config: &serde_json::
 }
 
 pub fn touched(ui: &AppWindow) {
+    crate::video_ui::unfocus(ui);
     let f = ui.global::<Focus>();
     if !f.get_editing() {
         f.set_zone(FocusZone::None);

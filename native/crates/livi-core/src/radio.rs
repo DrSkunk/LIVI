@@ -6,6 +6,8 @@ pub(crate) mod audio;
 #[cfg(all(usb_host, feature = "sdr"))]
 mod chip;
 #[cfg(all(usb_host, feature = "sdr"))]
+mod country;
+#[cfg(all(usb_host, feature = "sdr"))]
 mod dab;
 #[cfg(all(usb_host, feature = "sdr"))]
 mod fm;
@@ -13,9 +15,13 @@ pub(crate) mod focus;
 #[cfg(all(usb_host, feature = "sdr"))]
 mod list;
 #[cfg(all(usb_host, feature = "sdr"))]
+mod logos;
+#[cfg(all(usb_host, feature = "sdr"))]
 mod receiver;
 #[cfg(all(usb_host, feature = "sdr"))]
 mod thread;
+#[cfg(all(usb_host, feature = "sdr", feature = "net"))]
+mod web_logos;
 
 use livi_core_proto::state::{Dab, Fm, FmStation, MediaCaps, NowPlaying, Player, Protocol};
 use tokio::sync::mpsc;
@@ -24,7 +30,10 @@ use tokio::sync::mpsc;
 pub use receiver::{now, run};
 
 /// One stick, so one band at a time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Band {
     Dab,
     Fm,
@@ -79,6 +88,7 @@ pub enum RadioAsk {
         station: Station,
         by: i32,
     },
+    RefreshLogos,
 }
 
 pub type RadioAsks = mpsc::UnboundedReceiver<RadioAsk>;
@@ -169,6 +179,7 @@ pub fn fm_now(fm: &Fm) -> NowPlaying {
         title,
         artist,
         album: khz.map(mhz_label),
+        artwork: khz.and_then(|k| fm.logo(k)).cloned(),
         playing: Some(fm.playing),
         player: Some(Player::Fm),
         can: STEPS,
@@ -196,6 +207,7 @@ mod tests {
                 favorite: false,
                 hidden: false,
                 logo: Some("logo".into()),
+                ..Default::default()
             }],
             playing: true,
             ..Dab::default()

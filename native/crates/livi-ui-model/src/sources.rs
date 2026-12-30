@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
+use std::path::Path;
+
+use livi_core_proto::config::Config;
 use livi_core_proto::state::{State, VolumeKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,42 @@ pub enum Kind {
     Local,
 }
 
+pub const KINDS: [Kind; 7] = [
+    Kind::Phone,
+    Kind::Dab,
+    Kind::Fm,
+    Kind::Line,
+    Kind::Cd,
+    Kind::Usb,
+    Kind::Local,
+];
+
+impl Kind {
+    pub fn enabled(self, c: &Config) -> bool {
+        match self {
+            Self::Phone => c.source_phone,
+            Self::Dab => c.source_dab,
+            Self::Fm => c.source_fm,
+            Self::Line => c.line_in && c.line_in_device.as_ref().is_some_and(|d| !d.is_empty()),
+            Self::Cd => c.source_cd,
+            Self::Usb => c.source_usb,
+            Self::Local => c.source_local,
+        }
+    }
+
+    pub fn name(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Phone => ("media.phoneSource", "Phone"),
+            Self::Dab => ("media.dabSource", "DAB+"),
+            Self::Fm => ("media.fmSource", "FM"),
+            Self::Line => ("media.lineSource", "AUX"),
+            Self::Cd => ("media.cdSource", "CD"),
+            Self::Usb => ("media.usbSource", "USB"),
+            Self::Local => ("media.localMedia", "Local"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub kind: Kind,
@@ -25,7 +64,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn of(kind: Kind) -> Self {
+    pub fn of(kind: Kind) -> Self {
         Self {
             kind,
             name: String::new(),
@@ -122,8 +161,14 @@ pub enum Entry {
     Open(usize),
 }
 
-pub fn entry(list: &[Source], playing: Option<Kind>) -> Entry {
-    if let Some(i) = playing.and_then(|k| list.iter().position(|s| s.kind == k)) {
+pub fn playing(list: &[Source], kind: Kind, file: Option<&str>) -> Option<usize> {
+    let mut of_kind = (0..list.len()).filter(|i| list[*i].kind == kind);
+    let holds = |i: &usize| file.is_some_and(|f| Path::new(f).starts_with(&list[*i].root));
+    of_kind.clone().find(holds).or_else(|| of_kind.next())
+}
+
+pub fn entry(list: &[Source], playing: Option<usize>) -> Entry {
+    if let Some(i) = playing {
         return Entry::Open(i);
     }
     let mut ready = (0..list.len()).filter(|i| !list[*i].unpicked());
@@ -213,12 +258,26 @@ mod tests {
     #[test]
     fn the_tab_opens_the_playing_or_only_source() {
         let list = sources(&state());
-        assert_eq!(entry(&list, Some(Kind::Fm)), Entry::Open(2));
+        assert_eq!(entry(&list, playing(&list, Kind::Fm, None)), Entry::Open(2));
         assert_eq!(entry(&list, None), Entry::Picker);
         assert_eq!(entry(&list[..1], None), Entry::Open(0));
         assert_eq!(entry(&[], None), Entry::Picker);
         let unpicked = Source::of(Kind::Usb);
         assert_eq!(entry(&[unpicked, list[0].clone()], None), Entry::Open(1));
         assert_eq!(find(&list, "/media/cd"), Some(4));
+    }
+
+    #[test]
+    fn the_playing_file_names_its_stick() {
+        let mut s = state();
+        s.library
+            .volumes
+            .push(volume(VolumeKind::Removable, "OTHER"));
+        let list = sources(&s);
+        let on = |file| playing(&list, Kind::Usb, file).map(|i| list[i].name.as_str());
+        assert_eq!(on(Some("/v/OTHER/a.mp3")), Some("OTHER"));
+        assert_eq!(on(Some("/v/STICK/a.mp3")), Some("STICK"));
+        assert_eq!(on(None), Some("STICK"));
+        assert_eq!(playing(&list[..1], Kind::Cd, None), None);
     }
 }

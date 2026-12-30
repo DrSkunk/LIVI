@@ -2,26 +2,60 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 
 use base64::Engine;
 use livi_core_proto::message::MediaControl;
-use livi_core_proto::state::{Dab, DabScan, DabStation, Fm, FmStation, NowPlaying, State};
+use livi_core_proto::picture::Picture;
+use livi_core_proto::state::{
+    Dab, DabScan, DabStation, Fm, FmStation, LogoLoad, NowPlaying, State,
+};
 use livi_dab::CHANNELS;
 use livi_fm::Rds;
 use livi_media::output::Output;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use super::audio::Audio;
 use super::list::{hidden_last, merged, move_station, star, step_target};
 use super::thread::{Cmd, Radio, Tuning};
-use super::{Band, RadioAsk, RadioAsks, Station, dab, fm, list, thread};
+use super::{Band, RadioAsk, RadioAsks, Station, dab, fm, list, logos, thread};
 use crate::files::state_files::{Sdr, load_sdr, save_sdr};
 use crate::hub::Hub;
 use crate::media::{self, Command, Commands, Kind, Router};
+
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const LAST_RETRY: Duration = Duration::from_secs(960);
+const LONGER_THAN_A_SONG: Duration = Duration::from_secs(480);
+
+#[derive(Default)]
+struct Returning {
+    service: u32,
+    first_seen: HashMap<u64, Instant>,
+    settled: bool,
+}
+
+impl Returning {
+    fn is_logo(&mut self, service: u32, data: &[u8], now: Instant) -> bool {
+        if self.service != service {
+            *self = Self {
+                service,
+                ..Self::default()
+            };
+        }
+        let mut picture = DefaultHasher::new();
+        data.hash(&mut picture);
+        let first = *self.first_seen.entry(picture.finish()).or_insert(now);
+        let settles = !self.settled && now - first >= LONGER_THAN_A_SONG;
+        self.settled |= settles;
+        settles
+    }
+}
 
 fn tuning(state: &State) -> Tuning {
     let c = &state.config;
@@ -67,14 +101,22 @@ pub async fn run(
 ) {
     let (cmd_tx, cmd_rx) = std_mpsc::channel();
     let (ev_tx, mut events) = mpsc::unbounded_channel();
+    let (logo_tx, mut online) = mpsc::unbounded_channel();
     let mut out = Out {
         hub: hub.clone(),
         gst: gst.clone(),
         cmds: cmd_tx.clone(),
         user_data: user_data.clone(),
         own: load_sdr(&user_data),
+        country: hub.watch().borrow().config.country.clone(),
         logos: dab::load_images(&user_data.join(dab::LOGOS)),
         slide_logos: dab::load_images(&user_data.join(dab::SLIDE_LOGOS)),
+        online_logos: dab::load_images(&user_data.join(dab::ONLINE_LOGOS)),
+        logo_tx,
+        logos_tried: BTreeSet::new(),
+        returning: Returning::default(),
+        retry: FIRST_RETRY,
+        retry_at: None,
     };
     hidden_last(&mut out.own.stations);
     hidden_last(&mut out.own.fm_stations);
@@ -86,6 +128,10 @@ pub async fn run(
     out.publish();
     let mut state: watch::Receiver<State> = hub.watch();
     let mut tune = tuning(&state.borrow());
+    let mut auto_logos = state.borrow().config.dab_logos_online;
+    if auto_logos {
+        out.load_logos();
+    }
     let started = std::thread::Builder::new()
         .name("radio".into())
         .spawn(move || thread::run(cmd_rx, ev_tx, tune));
@@ -156,6 +202,7 @@ pub async fn run(
                     RadioAsk::Favorite { station, favorite } => out.favorite(&s, station, favorite),
                     RadioAsk::Hide { station, hidden } => out.hide(station, hidden),
                     RadioAsk::Move { station, by } => out.move_station(station, by),
+                    RadioAsk::RefreshLogos => out.refresh_logos(),
                     RadioAsk::Step(by) => {
                         let next = match band {
                             Band::Dab => step_target(&s.dab.stations, s.dab.station, by).map(Station::dab),
@@ -228,6 +275,9 @@ pub async fn run(
                         if state.borrow().dab.scan.is_some() {
                             out.own.stations = merged(&out.own.stations, list, |s| s.label.to_lowercase());
                             out.keep();
+                            if auto_logos {
+                                out.load_logos();
+                            }
                         }
                         hub.update(|s| s.dab.scan = None);
                     }
@@ -236,6 +286,9 @@ pub async fn run(
                         if state.borrow().fm.scan.is_some() {
                             out.own.fm_stations = fm::merged(&out.own.fm_stations, list);
                             out.keep();
+                            if auto_logos {
+                                out.load_logos();
+                            }
                         }
                         hub.update(|s| s.fm.scan = None);
                     }
@@ -264,7 +317,7 @@ pub async fn run(
                     Radio::Audio(units) => audio.push(&gst, &units),
                     Radio::DabText(t) => hub.update(|s| if s.dab.active { s.dab.text = Some(t) }),
                     Radio::Slide { mime, data } => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                        let b64 = Picture::from(base64::engine::general_purpose::STANDARD.encode(&data));
                         let tuned = {
                             let s = state.borrow();
                             s.dab.station.filter(|_| s.dab.active)
@@ -275,20 +328,31 @@ pub async fn run(
                         hub.update(|s| if s.dab.active { s.dab.slide = Some(b64) });
                     }
                     Radio::Rds(r) => {
-                        if let Rds::Name(name) = &r {
-                            let tuned = {
-                                let s = state.borrow();
-                                s.fm.station.filter(|_| s.fm.active)
-                            };
-                            out.rename_fm(tuned, name);
+                        let (tuned, pi) = {
+                            let s = state.borrow();
+                            (s.fm.station.filter(|_| s.fm.active), s.fm.pi)
+                        };
+                        let findable = match &r {
+                            Rds::Name(name) => out.rename_fm(tuned, name),
+                            Rds::Pi(pi) => out.learn_pi(tuned, *pi),
+                            Rds::Ecc(ecc) => out.learn_ecc(tuned, pi, *ecc),
+                            _ => false,
+                        };
+                        if findable && auto_logos {
+                            out.load_logos();
                         }
                         hub.update(|s| rds(&mut s.fm, r));
                     }
                     Radio::Logo { service, mime, data } => {
                         dab::keep_image(&user_data.join(dab::LOGOS), service, mime, &data);
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                        let b64 = Picture::from(base64::engine::general_purpose::STANDARD.encode(&data));
                         if out.logos.insert(service, b64.clone()) != Some(b64) {
                             out.publish();
+                        }
+                    }
+                    Radio::Names(names) => {
+                        if out.learn_names(names) && auto_logos {
+                            out.load_logos();
                         }
                     }
                     Radio::Error(e) => {
@@ -307,6 +371,16 @@ pub async fn run(
                     }
                 }
             }
+            Some(found) = online.recv() => out.online_logo(found),
+            () = tokio::time::sleep_until(out.retry_at.unwrap_or_else(Instant::now)),
+                if out.retry_at.is_some() =>
+            {
+                out.retry_at = None;
+                if auto_logos {
+                    out.logos_tried.clear();
+                    out.load_logos();
+                }
+            }
             changed = state.changed() => {
                 if changed.is_err() {
                     return;
@@ -317,6 +391,18 @@ pub async fn run(
                     tune = next;
                     let _ = cmd_tx.send(Cmd::Tuning(tune));
                 }
+                let moved = out.country != s.config.country;
+                if moved {
+                    out.country = s.config.country.clone();
+                }
+                let auto = s.config.dab_logos_online;
+                if auto && !auto_logos {
+                    out.logos_tried.clear();
+                }
+                if auto && (moved || !auto_logos) {
+                    out.load_logos();
+                }
+                auto_logos = auto;
                 audio.follow(&gst, &s);
             }
         }
@@ -330,7 +416,8 @@ fn rds(fm: &mut Fm, r: Rds) {
     match r {
         Rds::Name(n) => fm.name = Some(n.trim().to_string()).filter(|n| !n.is_empty()),
         Rds::Text(t) => fm.text = Some(t.trim().to_string()).filter(|t| !t.is_empty()),
-        Rds::Pi(_) | Rds::Pty(_) => {}
+        Rds::Pi(pi) => fm.pi = Some(pi),
+        Rds::Ecc(_) | Rds::Pty(_) => {}
     }
 }
 
@@ -341,6 +428,7 @@ fn tuned_fm(fm: &mut Fm, khz: u32) {
     fm.station = Some(khz);
     fm.name = None;
     fm.text = None;
+    fm.pi = None;
     fm.signal = Default::default();
 }
 
@@ -360,6 +448,7 @@ fn quiet_fm(fm: &mut Fm) {
     fm.playing = false;
     fm.name = None;
     fm.text = None;
+    fm.pi = None;
     fm.signal = Default::default();
 }
 
@@ -373,6 +462,7 @@ fn dab_gone(dab: &mut Dab) {
         stations: std::mem::take(&mut dab.stations),
         last_station: dab.last_station,
         gains_db: std::mem::take(&mut dab.gains_db),
+        logo_load: dab.logo_load,
         ..Dab::default()
     };
 }
@@ -385,25 +475,196 @@ fn fm_gone(fm: &mut Fm) {
     };
 }
 
+fn lookups(
+    own: &Sdr,
+    country: &str,
+    sent: &HashMap<u32, Picture>,
+    online: &HashMap<u32, Picture>,
+) -> impl Iterator<Item = logos::Wanted> {
+    let dab = own.stations.iter().filter_map(|st| {
+        let id = st.service_id;
+        Some(logos::Wanted {
+            band: Band::Dab,
+            id,
+            name: st.radio_dns.clone()?,
+            search: (!sent.contains_key(&id)).then(|| st.label.clone()),
+        })
+    });
+    let fm = own.fm_stations.iter().filter_map(|st| {
+        let pi = st.pi?;
+        let id = fm::logo_id(st.khz, pi);
+        let ecc = fm::ecc(st, &own.fm_stations, country)?;
+        let dab = own.stations.iter().find(|d| d.service_id == id);
+        if dab.is_some() && online.contains_key(&id) {
+            return None;
+        }
+        let name = match dab {
+            Some(d) if d.radio_dns.is_some() => "",
+            Some(d) => &d.label,
+            None => &st.name,
+        };
+        let searched = !name.is_empty() && !sent.contains_key(&id);
+        Some(logos::Wanted {
+            band: Band::Fm,
+            id,
+            name: fm::radio_dns(st.khz, pi, ecc),
+            search: searched.then(|| name.to_string()),
+        })
+    });
+    dab.chain(fm)
+}
+
+fn rank(own: &Sdr, id: u32) -> u8 {
+    let mut dab = own.stations.iter().filter(|s| s.service_id == id);
+    let fm = |s: &&FmStation| s.pi.is_some_and(|pi| fm::logo_id(s.khz, pi) == id);
+    let mut fm = own.fm_stations.iter().filter(fm);
+    if own.last_station == Some(id) || fm.clone().any(|s| own.last_fm == Some(s.khz)) {
+        0
+    } else if dab.any(|s| s.favorite) || fm.any(|s| s.favorite) {
+        1
+    } else {
+        2
+    }
+}
+
 struct Out {
     hub: Arc<Hub>,
     gst: Output,
     cmds: std_mpsc::Sender<Cmd>,
     user_data: PathBuf,
     own: Sdr,
-    logos: HashMap<u32, String>,
-    slide_logos: HashMap<u32, String>,
+    country: String,
+    logos: HashMap<u32, Picture>,
+    slide_logos: HashMap<u32, Picture>,
+    online_logos: HashMap<u32, Picture>,
+    logo_tx: mpsc::UnboundedSender<logos::Found>,
+    logos_tried: BTreeSet<(Band, u32)>,
+    returning: Returning,
+    retry: Duration,
+    retry_at: Option<Instant>,
 }
 
 impl Out {
-    fn slide_logo(&mut self, service: u32, mime: &str, data: &[u8], b64: &str) {
-        if self.logos.contains_key(&service)
-            || self.slide_logos.get(&service).map(String::as_str) == Some(b64)
+    fn show_logo_load(&self, load: LogoLoad) {
+        self.hub.update(|s| s.dab.logo_load = load);
+    }
+
+    fn logo(&self, id: u32) -> Option<Picture> {
+        self.online_logos
+            .get(&id)
+            .or_else(|| self.logos.get(&id))
+            .or_else(|| self.slide_logos.get(&id))
+            .cloned()
+    }
+
+    fn lookups(&self) -> impl Iterator<Item = logos::Wanted> {
+        lookups(&self.own, &self.country, &self.logos, &self.online_logos)
+    }
+
+    fn answered(&self, band: Band) -> &BTreeSet<u32> {
+        match band {
+            Band::Dab => &self.own.logos_answered,
+            Band::Fm => &self.own.fm_logos_answered,
+        }
+    }
+
+    fn load_logos(&mut self) {
+        if self.hub.watch().borrow().dab.logo_load == LogoLoad::Loading {
+            return;
+        }
+        let mut wanted: Vec<logos::Wanted> = Vec::new();
+        for w in self.lookups() {
+            if !self.answered(w.band).contains(&w.id)
+                && !self.logos_tried.contains(&(w.band, w.id))
+                && !wanted.iter().any(|o| o.id == w.id)
+            {
+                wanted.push(w);
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        wanted.sort_by_key(|w| rank(&self.own, w.id));
+        self.logos_tried
+            .extend(wanted.iter().map(|w| (w.band, w.id)));
+        self.show_logo_load(LogoLoad::Loading);
+        tokio::spawn(logos::fetch(wanted, self.logo_tx.clone()));
+    }
+
+    fn refresh_logos(&mut self) {
+        if self.lookups().next().is_none() {
+            self.show_logo_load(LogoLoad::ScanNeeded);
+            return;
+        }
+        self.own.logos_answered.clear();
+        self.own.fm_logos_answered.clear();
+        self.logos_tried.clear();
+        self.retry = FIRST_RETRY;
+        self.load_logos();
+    }
+
+    fn online_logo(&mut self, found: logos::Found) {
+        match found {
+            logos::Found::Answer { band, id, logo } => {
+                match band {
+                    Band::Dab => self.own.logos_answered.insert(id),
+                    Band::Fm => self.own.fm_logos_answered.insert(id),
+                };
+                let Some((mime, data)) = logo else { return };
+                let dir = self.user_data.join(dab::ONLINE_LOGOS);
+                dab::keep_image(&dir, id, mime, &data);
+                let b64 = Picture::from(base64::engine::general_purpose::STANDARD.encode(&data));
+                if self.online_logos.insert(id, b64.clone()) != Some(b64) {
+                    self.publish();
+                }
+            }
+            logos::Found::Done(outcome) => {
+                save_sdr(&self.user_data, &self.own);
+                self.show_logo_load(match outcome {
+                    logos::Outcome::Offline => LogoLoad::Offline,
+                    _ => LogoLoad::Idle,
+                });
+                match outcome {
+                    logos::Outcome::Complete => self.retry = FIRST_RETRY,
+                    _ => {
+                        self.retry_at = Some(Instant::now() + self.retry);
+                        self.retry = (self.retry * 2).min(LAST_RETRY);
+                    }
+                }
+                self.load_logos();
+            }
+        }
+    }
+
+    fn learn_names(&mut self, names: Vec<(u32, String)>) -> bool {
+        let mut learned = false;
+        for (service, name) in names {
+            let listed = self
+                .own
+                .stations
+                .iter_mut()
+                .find(|st| st.service_id == service && st.radio_dns.is_none());
+            if let Some(st) = listed {
+                st.radio_dns = Some(name);
+                learned = true;
+            }
+        }
+        if learned {
+            self.keep();
+        }
+        learned
+    }
+
+    fn slide_logo(&mut self, service: u32, mime: &str, data: &[u8], b64: &Picture) {
+        if self.online_logos.contains_key(&service)
+            || self.logos.contains_key(&service)
+            || !self.returning.is_logo(service, data, Instant::now())
+            || self.slide_logos.get(&service) == Some(b64)
         {
             return;
         }
         dab::keep_image(&self.user_data.join(dab::SLIDE_LOGOS), service, mime, data);
-        self.slide_logos.insert(service, b64.to_string());
+        self.slide_logos.insert(service, b64.clone());
         self.publish();
     }
 
@@ -420,16 +681,20 @@ impl Out {
         let own = &self.own;
         let mut stations = own.stations.clone();
         for st in &mut stations {
-            st.logo = self
-                .logos
-                .get(&st.service_id)
-                .or_else(|| self.slide_logos.get(&st.service_id))
-                .cloned();
+            st.logo = self.logo(st.service_id);
         }
+        let mut fm_stations = own.fm_stations.clone();
+        for st in &mut fm_stations {
+            st.logo = st.pi.and_then(|pi| self.logo(fm::logo_id(st.khz, pi)));
+        }
+        let findable = self.lookups().next().is_some();
         self.hub.update(|s| {
+            if s.dab.logo_load == LogoLoad::ScanNeeded && findable {
+                s.dab.logo_load = LogoLoad::Idle;
+            }
             s.dab.stations = stations;
             s.dab.last_station = own.last_station;
-            s.fm.stations = own.fm_stations.clone();
+            s.fm.stations = fm_stations;
             s.fm.last_station = own.last_fm;
         });
     }
@@ -550,9 +815,8 @@ impl Out {
                     list.push(FmStation {
                         khz: station.id,
                         name: s.fm.name.clone().filter(|_| tuned).unwrap_or_default(),
-                        pi: None,
-                        favorite: false,
-                        hidden: false,
+                        pi: s.fm.pi.filter(|_| tuned),
+                        ..Default::default()
                     });
                 }
                 star(list, station.id, favorite)
@@ -565,16 +829,46 @@ impl Out {
 
     /// The name a scan heard first can be a scrolled title. The one RDS settles on replaces it.
     /// Holds no borrow of the state: `keep` publishes into it.
-    fn rename_fm(&mut self, tuned: Option<u32>, name: &str) {
+    fn rename_fm(&mut self, tuned: Option<u32>, name: &str) -> bool {
         let name = name.trim();
-        let Some(khz) = tuned else {
-            return;
+        let Some(st) = self.tuned_fm(tuned) else {
+            return false;
         };
-        let listed = self.own.fm_stations.iter_mut().find(|st| st.khz == khz);
-        if let Some(st) = listed.filter(|st| !name.is_empty() && st.name != name) {
-            st.name = name.to_string();
-            self.keep();
+        if name.is_empty() || st.name == name {
+            return false;
         }
+        let first = std::mem::replace(&mut st.name, name.to_string()).is_empty();
+        let id = st.pi.map(|pi| fm::logo_id(st.khz, pi));
+        if let Some(id) = id.filter(|&id| first && self.logo(id).is_none()) {
+            self.own.fm_logos_answered.remove(&id);
+            self.logos_tried.remove(&(Band::Fm, id));
+        }
+        self.keep();
+        first
+    }
+
+    fn tuned_fm(&mut self, tuned: Option<u32>) -> Option<&mut FmStation> {
+        let list = &mut self.own.fm_stations;
+        list.iter_mut().find(|st| Some(st.khz) == tuned)
+    }
+
+    fn learn_pi(&mut self, tuned: Option<u32>, pi: u16) -> bool {
+        let Some(st) = self.tuned_fm(tuned).filter(|st| st.pi.is_none()) else {
+            return false;
+        };
+        st.pi = Some(pi);
+        self.keep();
+        true
+    }
+
+    fn learn_ecc(&mut self, tuned: Option<u32>, pi: Option<u16>, ecc: u8) -> bool {
+        let listed = self.tuned_fm(tuned).filter(|st| st.pi == pi);
+        let Some(st) = listed.filter(|st| st.pi.is_some() && st.ecc != Some(ecc)) else {
+            return false;
+        };
+        st.ecc = Some(ecc);
+        self.keep();
+        true
     }
 
     fn hide(&mut self, station: Station, hidden: bool) {
@@ -656,6 +950,19 @@ mod tests {
     }
     use livi_core_proto::state::Protocol;
 
+    #[test]
+    fn only_a_picture_that_outlasts_a_song_becomes_the_icon() {
+        let mut r = Returning::default();
+        let start = Instant::now();
+        let at = |min: u64| start + Duration::from_secs(min * 60);
+        assert!(!r.is_logo(1, b"logo", at(0)));
+        assert!(!r.is_logo(1, b"cover", at(5)));
+        assert!(!r.is_logo(1, b"cover", at(8)));
+        assert!(r.is_logo(1, b"logo", at(9)));
+        assert!(!r.is_logo(1, b"cover", at(30)));
+        assert!(!r.is_logo(2, b"logo", at(31)));
+    }
+
     fn dab_station(id: u32) -> DabStation {
         DabStation {
             service_id: id,
@@ -666,18 +973,74 @@ mod tests {
             frequency_hz: 1,
             favorite: false,
             hidden: false,
-            logo: None,
+            ..Default::default()
         }
     }
 
     fn fm_station(khz: u32) -> FmStation {
         FmStation {
             khz,
-            name: String::new(),
-            pi: None,
-            favorite: false,
-            hidden: false,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_station_on_both_bands_is_searched_by_its_full_name() {
+        let none = HashMap::new();
+        let fm = FmStation {
+            name: "RADIO HH".into(),
+            pi: Some(0xd358),
+            ..fm_station(103_600)
+        };
+        let mut own = Sdr {
+            fm_stations: vec![fm],
+            ..Default::default()
+        };
+        let asked = |own: &Sdr, online: &HashMap<u32, Picture>| {
+            lookups(own, "DE", &none, online)
+                .map(|w| (w.band, w.id, w.search))
+                .collect::<Vec<_>>()
+        };
+        let full = || Some("Radio Hamburg".to_string());
+        assert_eq!(
+            asked(&own, &none),
+            [(Band::Fm, 0xd358, Some("RADIO HH".into()))]
+        );
+        own.stations = vec![DabStation {
+            label: "Radio Hamburg".into(),
+            ..dab_station(0xd358)
+        }];
+        assert_eq!(asked(&own, &none), [(Band::Fm, 0xd358, full())]);
+        own.stations[0].radio_dns = Some("0.d358.11ff.de0".into());
+        assert_eq!(
+            asked(&own, &none),
+            [(Band::Dab, 0xd358, full()), (Band::Fm, 0xd358, None)]
+        );
+        let online = HashMap::from([(0xd358, Picture::from("AAAA"))]);
+        assert_eq!(asked(&own, &online), [(Band::Dab, 0xd358, full())]);
+    }
+
+    #[test]
+    fn the_last_stations_get_their_logos_first() {
+        let own = Sdr {
+            stations: vec![
+                dab_station(1),
+                DabStation {
+                    favorite: true,
+                    ..dab_station(2)
+                },
+                dab_station(3),
+                dab_station(0xd359),
+            ],
+            last_station: Some(3),
+            fm_stations: vec![FmStation {
+                pi: Some(0xd359),
+                ..fm_station(106_800)
+            }],
+            last_fm: Some(106_800),
+            ..Default::default()
+        };
+        assert_eq!([1, 2, 3, 0xd359].map(|id| rank(&own, id)), [2, 1, 0, 0]);
     }
 
     #[test]

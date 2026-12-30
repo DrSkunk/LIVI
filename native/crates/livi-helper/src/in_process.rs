@@ -37,7 +37,11 @@ pub struct Host {
     #[cfg(target_os = "android")]
     pub phones: crate::wireless::Phones,
     #[cfg(target_os = "android")]
+    pub close_phones: crate::wireless::Close,
+    #[cfg(target_os = "android")]
     pub hotspot: crate::wireless::Hotspot,
+    #[cfg(target_os = "android")]
+    pub close_hotspot: crate::wireless::Close,
     #[cfg(target_os = "android")]
     pub drop_phone: livi_sock::DropLink,
     #[cfg(target_os = "android")]
@@ -165,7 +169,7 @@ fn serve(start: HelperStart, host: Host) -> Held {
     let over_dongle =
         bt_adapter == livi_link_host::link::CHOICE || bt_adapter == livi_core_proto::helper::MODULE;
     let kernel_bt =
-        !over_dongle && cfg!(feature = "bluez") && livi_core_proto::helper::kernel_bluetooth();
+        cfg!(feature = "bluez") && livi_core_proto::helper::kernel_bluetooth(bt_adapter);
     let dongle_ap = start.settings.wifi_iface == livi_link_host::link::CHOICE;
     let dongle = crate::bt_dongle::Dongle::default();
     let pairing = livi_helper_stack::pairing::Pairing::default();
@@ -195,7 +199,15 @@ fn serve(start: HelperStart, host: Host) -> Held {
     let (bluez, bluez_later) = watch::channel(None);
     let bluez = Arc::new(bluez);
     let sco_sink = livi_helper_stack::sco::ScoSink::default();
-    let (aa_events, wired_phones) = crate::aa::serve(&host.sockets, sco_sink.clone(), true);
+    let over_link = livi_aa::dongle::Control::default();
+    let (aa_events, wired_phones) =
+        crate::aa::serve(&host.sockets, sco_sink.clone(), over_link.clone(), true);
+    let on_link = crate::link_phone::AndroidAuto {
+        control: over_link,
+        sessions: host.sockets.sessions.clone(),
+        events: aa_events.clone(),
+    };
+    let link_phones = link.clone();
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     let (carplay, android_auto) = (
         start.settings.wireless_carplay,
@@ -268,11 +280,13 @@ fn serve(start: HelperStart, host: Host) -> Held {
     #[cfg(target_os = "android")]
     let sock = match &wireless {
         Some((identity, base)) if carplay => {
-            let base = base.clone();
+            let (base, live_wifi) = (base.clone(), wifi.clone());
             LiviSockConfig {
                 identity: identity.clone(),
                 disconnect: Some(host.drop_phone.clone()),
-                cp_live: Some(Arc::new(move || crate::wireless::session_cp(&base))),
+                cp_live: Some(Arc::new(move || {
+                    crate::dongle::wireless_config(&base, &live_wifi)
+                })),
                 ..sock
             }
         }
@@ -343,10 +357,27 @@ fn serve(start: HelperStart, host: Host) -> Held {
         mirror: start.mirror.clone(),
     };
     #[cfg(target_os = "android")]
-    if over_dongle && (carplay || airplay.mirror.is_some()) {
+    if dongle_ap {
         tokio::spawn(announce_on_link(
             link.clone(),
             link_net.clone(),
+            cp.clone(),
+            airplay.clone(),
+            carplay,
+        ));
+    }
+    #[cfg(target_os = "android")]
+    if wireless.is_none() {
+        let close = host.close_phones.clone();
+        tokio::task::spawn_blocking(move || close());
+    }
+    #[cfg(target_os = "android")]
+    if dongle_ap || !(carplay || android_auto) {
+        let close = host.close_hotspot.clone();
+        tokio::task::spawn_blocking(move || close());
+    } else if over_dongle {
+        tokio::spawn(crate::wireless::hold_hotspot(
+            host.hotspot.clone(),
             cp.clone(),
             airplay.clone(),
             carplay,
@@ -377,7 +408,7 @@ fn serve(start: HelperStart, host: Host) -> Held {
         });
         tokio::spawn(crate::wireless::listen(
             host.phones.clone(),
-            host.hotspot.clone(),
+            (!dongle_ap).then(|| host.hotspot.clone()),
             host.page_phone.clone(),
             crate::wireless::Wireless {
                 auth: auth.clone(),
@@ -387,6 +418,7 @@ fn serve(start: HelperStart, host: Host) -> Held {
                 state: state.clone(),
                 airplay: airplay.clone(),
                 drop: host.drop_phone.clone(),
+                wifi: wifi.clone(),
                 carplay,
                 android_auto,
             },
@@ -473,6 +505,11 @@ fn serve(start: HelperStart, host: Host) -> Held {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         airplay,
     };
+    tokio::spawn(crate::link_phone::watch(
+        link_phones,
+        on_link,
+        wired.clone(),
+    ));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     tokio::spawn(crate::wired::watch(wired));
     #[cfg(target_os = "macos")]
@@ -564,7 +601,10 @@ async fn announce_on_link(
     airplay: crate::wired::Airplay,
     carplay: bool,
 ) {
-    let mut held: Option<(u32, Vec<livi_mdns::responder::Responder>)> = None;
+    use livi_mdns::responder::Responder;
+    use livi_mdns::service::Host;
+
+    let mut held: Option<(u32, Vec<Responder>)> = None;
     loop {
         let on = link
             .is_present()
@@ -577,10 +617,13 @@ async fn announce_on_link(
         if held.as_ref().map(|(scope, _)| *scope) != on.map(|(scope, _)| scope) {
             held = on.map(|(scope, address)| {
                 let wire = crate::wired::Wire::Link(scope);
-                (
-                    scope,
-                    crate::wired::announce(wire, address, &cp, &airplay, carplay),
-                )
+                let mut said = crate::wired::announce(wire, address, &cp, &airplay, carplay);
+                let page = Host::new(crate::web::NAME, livi_link_host::link::ipv4, address);
+                match Responder::on_link(scope, page) {
+                    Ok(page) => said.push(page),
+                    Err(e) => eprintln!("[mdns] {}.local not announced: {e}", crate::web::NAME),
+                }
+                (scope, said)
             });
         }
         tokio::time::sleep(LINK_ANNOUNCE_CHECK).await;
@@ -657,6 +700,7 @@ fn serve_shared(
         wifi_iface: String::new(),
         events: pairing.events(),
         set_playback_status: Box::new(|_| {}),
+        set_track: Box::new(|_| {}),
         deauth_dongle: dongle_ap.then_some(livi_link_host::ap::deauth as fn() -> Option<usize>),
         bluetooth,
         pairing,

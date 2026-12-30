@@ -9,6 +9,8 @@ import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -77,6 +79,8 @@ public class LiviActivity extends NativeActivity {
     private static native void key(int keycode, int scancode, int typed, boolean down, boolean repeat);
 
     static native void media(int control);
+
+    static native void seekStep(int steps);
 
     static native void publish(String json);
 
@@ -356,6 +360,10 @@ public class LiviActivity extends NativeActivity {
         });
     }
 
+    private boolean bluetoothOn() {
+        return LiviBluetooth.on(this);
+    }
+
     private String install(String path) {
         CompletableFuture<String> result = new CompletableFuture<>();
         BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -379,6 +387,7 @@ public class LiviActivity extends NativeActivity {
             PackageInstaller installer = getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params =
                     new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(getPackageName());
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             }
@@ -404,6 +413,11 @@ public class LiviActivity extends NativeActivity {
         } finally {
             unregisterReceiver(receiver);
         }
+    }
+
+    private void copy(String text) {
+        runOnUiThread(() -> getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText("LIVI", text)));
     }
 
     private void pick() {
@@ -478,6 +492,10 @@ public class LiviActivity extends NativeActivity {
         return LiviStorage.roots(this);
     }
 
+    private String[] sharedFolders() {
+        return LiviStorage.folders(this);
+    }
+
     private String[] removableList(String root, String path) {
         return LiviStorage.list(this, root, path);
     }
@@ -488,6 +506,14 @@ public class LiviActivity extends NativeActivity {
 
     private String[] hotspot(String name, String passphrase, int frequency) {
         return LiviHotspot.start(this, name, passphrase, frequency);
+    }
+
+    private void closeBluetooth() {
+        LiviBluetooth.stop();
+    }
+
+    private void closeHotspot() {
+        LiviHotspot.stop();
     }
 
     @Override

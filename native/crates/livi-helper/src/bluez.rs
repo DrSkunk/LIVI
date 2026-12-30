@@ -13,7 +13,6 @@ use livi_helper_stack::driver::spawn_link;
 use livi_helper_stack::ident::Identity;
 use livi_helper_stack::livi_sock::{Bluez, Broadcaster, run_bluetooth};
 use livi_helper_stack::mfi_async::SharedCoprocessor;
-use livi_helper_stack::net;
 use livi_helper_stack::pairing::Pairing;
 use livi_helper_stack::reconnect;
 use livi_helper_stack::sco::ScoSink;
@@ -21,7 +20,7 @@ use livi_helper_stack::state::HelperState;
 use livi_wifi::Security;
 use tokio::sync::{mpsc, watch};
 
-use crate::aa::{AaConfig, Told, WiredPhones, bootstrap, on_dongle, stream};
+use crate::aa::{AaConfig, Told, WiredPhones, bootstrap, chosen_ap, stream};
 
 const AP_IP: &str = "10.10.0.1";
 
@@ -48,6 +47,7 @@ pub fn session_cp(cp: &CpConfig, dongle_ap: bool) -> CpConfig {
         return cp.clone();
     }
     CpConfig {
+        wifi_iface: crate::ap_iface(livi_link_host::link::CHOICE),
         ap_mac: livi_link_host::ap::mac().or_else(|| cp.ap_mac.clone()),
         av_address: livi_link_host::link::address(),
         ..cp.clone()
@@ -95,7 +95,10 @@ async fn adapter(chosen: &str) -> String {
 
 pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), Box<dyn Error>> {
     let wireless = b.wireless;
-    let adapter = adapter(&b.adapter).await;
+    let adapter = tokio::select! {
+        adapter = adapter(&b.adapter) => adapter,
+        _ = stop.changed() => return Ok(()),
+    };
     let _ =
         tokio::task::spawn_blocking(move || livi_helper_stack::bluetoothd::setup(wireless)).await;
     println!(
@@ -125,11 +128,16 @@ pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), 
         conn.clone(),
         adapter.clone(),
     ));
+    let chosen = if b.dongle_ap {
+        livi_link_host::link::CHOICE.to_string()
+    } else {
+        b.cp.wifi_iface.clone()
+    };
     tokio::spawn(reconnect::run(
         reconnect::Bluez {
             conn: conn.clone(),
             adapter: adapter.clone(),
-            ap_iface: b.cp.wifi_iface.clone(),
+            ap_iface: Box::new(move || crate::ap_iface(&chosen)),
         },
         b.state.clone(),
     ));
@@ -186,6 +194,7 @@ pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), 
     }
 
     let shared_events = b.pairing.events();
+    tokio::spawn(livi_helper_stack::avrcp_keys::watch(shared_events.clone()));
     let mpris = match bt::start_media_player(&conn, &adapter, shared_events.clone()).await {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -195,6 +204,7 @@ pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), 
     };
     {
         let bus = conn.clone();
+        let player = mpris.clone();
         let deps = livi_helper_stack::shared_sock::SharedSockDeps {
             adapter: adapter.clone(),
             wifi_iface: b.cp.wifi_iface.clone(),
@@ -207,6 +217,10 @@ pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), 
                     _ => "Stopped",
                 };
                 tokio::spawn(async move { h.set_status(status).await });
+            }),
+            set_track: Box::new(move |track| {
+                let Some(h) = player.clone() else { return };
+                tokio::spawn(async move { h.set_track(track).await });
             }),
             deauth_dongle: b
                 .dongle_ap
@@ -241,26 +255,12 @@ pub async fn serve(b: Bluetooth, mut stop: watch::Receiver<bool>) -> Result<(), 
 async fn access_point(cfg: &AaConfig, dongle_ap: bool) -> Told {
     let base = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        if dongle_ap {
-            let passphrase = base.passphrase.clone();
-            return on_dongle(&base, passphrase, livi_link_host::link::CHOICE);
-        }
-        let iface = base.wifi_iface.clone();
-        let live = livi_link_host::on_air(&iface);
-        let ssid = live
-            .as_ref()
-            .map(|ap| ap.ssid.clone())
-            .filter(|s| !s.is_empty());
-        let channel = live.as_ref().map_or(base.channel, |ap| ap.channel);
-        let security = live.map(|ap| ap.security).unwrap_or_default();
-        let bssid = net::wlan_mac(&iface).unwrap_or_default();
-        let told = AaConfig {
-            ssid: ssid.unwrap_or_else(|| base.ssid.clone()),
-            channel,
-            wifi_iface: iface,
-            ..base
+        let wifi = if dongle_ap {
+            livi_link_host::link::CHOICE
+        } else {
+            &base.wifi_iface
         };
-        (told, security, bssid)
+        chosen_ap(&base, base.passphrase.clone(), wifi)
     })
     .await
     .unwrap_or_else(|_| (cfg.clone(), Security::default(), String::new()))

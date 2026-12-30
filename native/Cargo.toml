@@ -11,7 +11,7 @@ i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
 parley_engine = { path = "vendor/parley_engine" }
 
 [workspace.package]
-version = "11.0.0"
+version = "11.1.1"
 edition = "2024"
 description = "LIVI - Linux In-Vehicle Infotainment"
 homepage = "https://f-io.dev"
@@ -41,7 +41,7 @@ gstreamer-base = "0.25"
 gstreamer-controller = "0.25"
 gstreamer-video = "0.25"
 lzokay-native = "0.2.1"
-nusb = "0.2.9"
+nusb = "0.2.11"
 nusb-android = { package = "nusb", git = "https://github.com/f-io/nusb", rev = "10895e1a7c762498324cb1c36a4b67cf60083235" }
 prost = "0.14.6"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -80,6 +80,7 @@ livi-cfg = { path = "crates/livi-cfg" }
 livi-aa = { path = "crates/livi-aa" }
 livi-aa-proto = { path = "crates/livi-aa-proto" }
 livi-aa-stack = { path = "crates/livi-aa-stack" }
+livi-aoap = { path = "crates/livi-aoap" }
 livi-aaudio = { path = "crates/livi-aaudio" }
 livi-audio = { path = "crates/livi-audio" }
 livi-bt-host = { path = "crates/livi-bt-host" }

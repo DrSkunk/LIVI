@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use base64::Engine;
+use image::RgbaImage;
+use livi_core_proto::picture::Picture;
 use livi_core_proto::state::{NowPlaying, Player, State};
 use livi_ui_model::media::{Radio, Station, dab, fm};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -23,9 +25,9 @@ pub struct MediaView {
     pub playing: bool,
     pub can_seek: bool,
     pub artwork: Option<Option<Pixels>>,
-    artwork_raw: Option<Option<String>>,
+    artwork_raw: Option<Option<Picture>>,
     pub track_art: Option<Option<(Player, Pixels)>>,
-    track_raw: Option<Option<(Player, String)>>,
+    track_raw: Option<Option<(Player, Picture)>>,
     pub session: String,
 }
 
@@ -57,17 +59,17 @@ pub struct Radios {
 #[derive(Default)]
 pub struct MediaReader {
     phone: NowPlaying,
-    artwork: Option<String>,
-    track_artwork: Option<(Player, String)>,
-    logos: HashMap<String, Option<Pixels>>,
+    artwork: Option<Picture>,
+    track_artwork: Option<(Player, Picture)>,
+    logos: HashMap<Picture, Option<Pixels>>,
     last_radio: Option<(Radio, Radio)>,
     shown_logos: [ShownLogos; 2],
-    slide: Option<(String, Option<Pixels>)>,
+    slide: Option<(Picture, Option<Pixels>)>,
 }
 
 #[derive(Default)]
 struct ShownLogos {
-    keys: Vec<Option<String>>,
+    keys: Vec<Option<Picture>>,
     pixels: Vec<Option<Pixels>>,
 }
 
@@ -159,39 +161,91 @@ impl MediaReader {
         pixels
     }
 
-    fn slide(&mut self, b64: &Option<String>) -> Option<Pixels> {
+    fn slide(&mut self, b64: &Option<Picture>) -> Option<Pixels> {
         let s = b64.as_ref()?;
         if let Some((key, px)) = &self.slide
             && key == s
         {
             return px.clone();
         }
-        let px = decode(s);
+        let px = decode_slide(s);
         self.slide = Some((s.clone(), px.clone()));
         px
     }
 
-    fn logo(&mut self, b64: &Option<String>) -> Option<Pixels> {
+    fn logo(&mut self, b64: &Option<Picture>) -> Option<Pixels> {
         let s = b64.as_ref()?;
         if let Some(px) = self.logos.get(s) {
             return px.clone();
         }
-        let px = decode(s);
+        let px = decode_logo(s);
         self.logos.insert(s.clone(), px.clone());
         px
     }
 }
 
 pub fn decode(base64: &str) -> Option<Pixels> {
+    Some(pixels(&rgba(base64)?))
+}
+
+pub fn decode_logo(base64: &str) -> Option<Pixels> {
+    Some(pixels(&squared(without_margin(rgba(base64)?))))
+}
+
+fn decode_slide(base64: &str) -> Option<Pixels> {
+    Some(pixels(&squared(rgba(base64)?)))
+}
+
+fn rgba(base64: &str) -> Option<RgbaImage> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64)
         .ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(
-        img.as_raw(),
-        img.width(),
-        img.height(),
-    ))
+    Some(image::load_from_memory(&bytes).ok()?.into_rgba8())
+}
+
+fn pixels(img: &RgbaImage) -> Pixels {
+    SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height())
+}
+
+fn without_margin(img: RgbaImage) -> RgbaImage {
+    const SOLID: u8 = 128;
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] >= SOLID {
+            (left, top) = (left.min(x), top.min(y));
+            (right, bottom) = (right.max(x + 1), bottom.max(y + 1));
+        }
+    }
+    if left >= right || (left, top, right, bottom) == (0, 0, img.width(), img.height()) {
+        return img;
+    }
+    image::imageops::crop_imm(&img, left, top, right - left, bottom - top).to_image()
+}
+
+fn squared(img: RgbaImage) -> RgbaImage {
+    const ALIKE: u8 = 12;
+    let (w, h) = img.dimensions();
+    let side = w.max(h);
+    if w == h || w == 0 || h == 0 {
+        return img;
+    }
+    let color = *img.get_pixel(0, 0);
+    let alike = |x, y| {
+        let p = img.get_pixel(x, y);
+        p[3] == 255 && (0..3).all(|c| p[c].abs_diff(color[c]) <= ALIKE)
+    };
+    let extends = if w > h {
+        (0..w).all(|x| alike(x, 0) && alike(x, h - 1))
+    } else {
+        (0..h).all(|y| alike(0, y) && alike(w - 1, y))
+    };
+    if !extends {
+        return img;
+    }
+    let mut square = RgbaImage::from_pixel(side, side, color);
+    let (x, y) = ((side - w) / 2, (side - h) / 2);
+    image::imageops::replace(&mut square, &img, x.into(), y.into());
+    square
 }
 
 #[cfg(test)]
@@ -227,6 +281,7 @@ mod tests {
             favorite: false,
             hidden: false,
             logo: Some(logo.into()),
+            ..Default::default()
         }];
         state
     }
@@ -247,11 +302,36 @@ mod tests {
     }
 
     #[test]
+    fn a_logo_loses_its_clear_margin() {
+        let shadow = image::Rgba([0, 0, 0, 40]);
+        let mut img = RgbaImage::from_pixel(20, 20, shadow);
+        for (x, y) in [(3, 5), (12, 9)] {
+            img.put_pixel(x, y, image::Rgba([1, 2, 3, 255]));
+        }
+        assert_eq!(without_margin(img).dimensions(), (10, 5));
+        assert_eq!(without_margin(RgbaImage::new(4, 4)).dimensions(), (4, 4));
+    }
+
+    #[test]
+    fn a_plain_edge_grows_into_a_square() {
+        let white = image::Rgba([255; 4]);
+        let ink = image::Rgba([0, 0, 0, 255]);
+        let mut img = RgbaImage::from_pixel(32, 24, white);
+        img.put_pixel(0, 12, ink);
+        let square = squared(img.clone());
+        assert_eq!(square.dimensions(), (32, 32));
+        assert_eq!((square[(5, 0)], square[(0, 16)]), (white, ink));
+        img.put_pixel(9, 0, ink);
+        assert_eq!(squared(img).dimensions(), (32, 24));
+        assert_eq!(squared(RgbaImage::new(4, 2)).dimensions(), (4, 2));
+    }
+
+    #[test]
     fn the_track_art_stays_while_the_phone_plays() {
         let mut reader = MediaReader::default();
         let mut s = State::default();
         s.now_playing.player = Some(Player::Files);
-        s.now_playing.artwork = Some(png());
+        s.now_playing.artwork = Some(png().into());
         let mut view = reader.read(&s);
         view.decode();
         assert!(matches!(view.track_art, Some(Some((Player::Files, _)))));

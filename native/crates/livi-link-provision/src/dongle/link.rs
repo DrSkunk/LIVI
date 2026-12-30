@@ -36,6 +36,7 @@ pub fn bundle(target: &str) -> Option<&'static [u8]> {
         "imx6ul_rtl8822cs" => super::arm::imx6ul::IMX6UL_RTL8822CS_LFWB,
         "imx6ul_rtl8822bs" => super::arm::imx6ul::IMX6UL_RTL8822BS_LFWB,
         "imx6ul_bcm4354" => super::arm::imx6ul::IMX6UL_BCM4354_LFWB,
+        "x1600_aic8800d80" => super::mips::x1600::X1600_LFWB,
         _ => return None,
     };
     (!bytes.is_empty()).then_some(bytes)
@@ -65,6 +66,10 @@ pub fn refused(error: &str) -> Option<u8> {
         .0
         .parse()
         .ok()
+}
+
+pub fn cut_off(error: &str) -> bool {
+    error.starts_with("upload: ")
 }
 
 pub fn without(bundle: &[u8], typ: u8) -> Result<Vec<u8>, String> {
@@ -117,6 +122,15 @@ mod tests {
         );
         assert_eq!(refused("image type 12 is not for this dongle"), Some(12));
         assert_eq!(refused("bundle magic mismatch"), None);
+    }
+
+    #[test]
+    fn an_upload_the_dongle_hangs_up_on_is_told_from_its_answers() {
+        assert!(cut_off("upload: io: Broken pipe (os error 32)"));
+        assert!(!cut_off("bundle magic mismatch"));
+        assert!(!cut_off(
+            "image type 2 is not for this dongle, nothing written"
+        ));
     }
 
     #[test]

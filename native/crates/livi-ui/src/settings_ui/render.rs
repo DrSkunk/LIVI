@@ -3,6 +3,7 @@
 // Additional terms: see NOTICE
 
 use super::*;
+use crate::media::{self, Pixels};
 
 pub(super) fn color(c: [u8; 3]) -> Color {
     Color::from_rgb_u8(c[0], c[1], c[2])
@@ -25,33 +26,24 @@ pub(super) fn row_kind(k: ModelRowKind) -> RowKind {
         ModelRowKind::Picture => RowKind::Picture,
         ModelRowKind::Pick => RowKind::Pick,
         ModelRowKind::Curve => RowKind::Curve,
+        ModelRowKind::Gauge => RowKind::Gauge,
     }
 }
 
-pub(super) fn logo(b64: &str) -> Option<Image> {
+fn cached(b64: &str, decode: fn(&str) -> Option<Pixels>) -> Option<Image> {
     LOGOS.with_borrow_mut(|cache| {
         cache
             .entry(b64.to_string())
-            .or_insert_with(|| crate::media::decode(b64).map(Image::from_rgba8))
+            .or_insert_with(|| decode(b64).map(Image::from_rgba8))
             .clone()
     })
-}
-
-pub fn focus_stops(r: &Row) -> usize {
-    match r.kind {
-        ModelRowKind::Item => r.tools.len(),
-        ModelRowKind::Device => usize::from(r.enabled) + r.tools.len(),
-        ModelRowKind::Pick => 1 + r.tools.len(),
-        _ if r.focusable() => 1,
-        _ => 0,
-    }
 }
 
 pub(super) fn row_data(r: &Row, focus_at: i32) -> RowData {
     let dev = r.device.as_ref();
     let picture = r.kind == ModelRowKind::Picture;
     let image = if picture {
-        logo(&r.value)
+        cached(&r.value, media::decode)
     } else {
         dev.map_or(r.icon, |d| Some(d.protocol_icon)).and_then(icon)
     };
@@ -61,7 +53,7 @@ pub(super) fn row_data(r: &Row, focus_at: i32) -> RowData {
         .badge
         .as_ref()
         .and_then(|b| b.logo.as_deref())
-        .and_then(logo);
+        .and_then(|b64| cached(b64, media::decode_logo));
     let tools: Vec<ToolData> = r
         .tools
         .iter()
@@ -93,11 +85,10 @@ pub(super) fn row_data(r: &Row, focus_at: i32) -> RowData {
         tools: ModelRc::from(Rc::new(VecModel::from(tools))),
         mono: r.mono,
         alert: r.alert,
-        tool_offset: match r.kind {
-            ModelRowKind::Item => 0,
-            ModelRowKind::Device => i32::from(r.enabled),
-            ModelRowKind::Pick if !r.tools.is_empty() => 1,
-            _ => -1,
+        tool_offset: if r.tools.is_empty() {
+            -1
+        } else {
+            i32::from(r.focusable())
         },
         icon_active: dev.is_some_and(|d| d.presence == Presence::Active),
         has_transport: transport.is_some(),
@@ -123,6 +114,11 @@ pub(super) fn row_data(r: &Row, focus_at: i32) -> RowData {
         },
         checked: r.checked,
         level: r.level,
+        health: match r.health {
+            Health::Good => 0,
+            Health::Low => 1,
+            Health::Critical => 2,
+        },
         enabled: r.enabled,
         has_swatch: swatch.is_some(),
         swatch: swatch.map(color).unwrap_or_default(),
@@ -144,18 +140,21 @@ pub(super) fn row_data(r: &Row, focus_at: i32) -> RowData {
 pub(super) fn custom_name(page: CustomPage) -> &'static str {
     match page {
         CustomPage::About => "About",
+        CustomPage::ApiToken => "API token",
         CustomPage::AudioInfo => "Audio info",
+        CustomPage::BtDevices => "Bluetooth devices",
         CustomPage::CarReadings => "Car readings",
         CustomPage::Obd2Info => "OBD-II status and live values",
-        CustomPage::ColorCalibration => "Color calibration",
-        CustomPage::ContrastGammaCalibration => "Contrast / Gamma",
+        CustomPage::CarService => "Car service",
+        CustomPage::ColorCalibration(_) => "Color calibration",
+        CustomPage::ColorProfile(_) => "Color profile",
+        CustomPage::ContrastGammaCalibration(_) => "Contrast / Gamma",
         CustomPage::DabReceiver => "DAB receiver",
         CustomPage::DabStations => "DAB stations",
         CustomPage::DashboardLayouts => "Dashboard layouts",
         CustomPage::EqCurve => "EQ curve",
         CustomPage::EqFilter => "EQ filter",
         CustomPage::EqFilterCurve => "EQ filter curve",
-        CustomPage::EqFiltersCurve => "EQ filters curve",
         CustomPage::EqFilters => "EQ filters",
         CustomPage::EqProfile => "EQ profile",
         CustomPage::EqProfiles => "EQ profiles",
@@ -266,7 +265,7 @@ pub(super) fn render_screen(c: &mut Controller, s: &SettingsState, state: &Value
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
-                    let stops = focus_stops(r);
+                    let stops = r.stops();
                     let at = if stops > 0 {
                         focus_rows.len() as i32
                     } else {
