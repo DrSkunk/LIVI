@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use livi_core_proto::picture::Picture;
 use livi_core_proto::state::DabStation;
 use livi_dab::Ensemble;
 
@@ -28,14 +29,28 @@ pub fn stations(e: &Ensemble, channel: &str, frequency: u32) -> Vec<DabStation> 
                 frequency_hz: frequency,
                 favorite: false,
                 hidden: false,
+                radio_dns: radio_dns(e, s.id),
                 logo: None,
             })
         })
         .collect()
 }
 
+fn radio_dns(e: &Ensemble, service: u32) -> Option<String> {
+    let (ensemble, ecc) = (e.id?, e.ecc?);
+    let country = service >> 12;
+    (country < 0x10).then(|| format!("0.{service:04x}.{ensemble:04x}.{country:x}{ecc:02x}"))
+}
+
+pub fn radio_dns_names(e: &Ensemble) -> Vec<(u32, String)> {
+    e.dab_plus_services()
+        .filter_map(|(s, _)| Some((s.id, radio_dns(e, s.id)?)))
+        .collect()
+}
+
 pub const LOGOS: &str = "dab/logos";
 pub const SLIDE_LOGOS: &str = "dab/slide-logos";
+pub const ONLINE_LOGOS: &str = "dab/online-logos";
 
 fn image_path(dir: &Path, service: u32) -> Option<PathBuf> {
     ["jpg", "png"]
@@ -54,7 +69,7 @@ pub fn keep_image(dir: &Path, service: u32, mime: &str, data: &[u8]) {
     }
 }
 
-pub fn load_images(dir: &Path) -> HashMap<u32, String> {
+pub fn load_images(dir: &Path) -> HashMap<u32, Picture> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return HashMap::new();
     };
@@ -66,7 +81,9 @@ pub fn load_images(dir: &Path) -> HashMap<u32, String> {
             let data = std::fs::read(&path).ok()?;
             Some((
                 service,
-                base64::engine::general_purpose::STANDARD.encode(data),
+                base64::engine::general_purpose::STANDARD
+                    .encode(data)
+                    .into(),
             ))
         })
         .collect()
@@ -79,6 +96,8 @@ mod tests {
 
     fn ensemble() -> Ensemble {
         let mut e = Ensemble {
+            id: Some(0x10bc),
+            ecc: Some(0xe0),
             label: Some("DR Deutschland".into()),
             ..Default::default()
         };
@@ -125,6 +144,7 @@ mod tests {
                 frequency_hz: 178_352_000,
                 favorite: false,
                 hidden: false,
+                radio_dns: Some("0.d220.10bc.de0".into()),
                 logo: None,
             }]
         );
@@ -150,7 +170,7 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         let loaded = load_images(&dir);
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[&0xd220], "cG5n");
+        assert_eq!(loaded[&0xd220], "cG5n".into());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load_images(&dir).is_empty());
     }

@@ -1,28 +1,31 @@
 # LIVI Link
 
 A CarPlay dongle, reflashed into a network accessory for LIVI's native CarPlay and Android Auto
-stacks. It is supported on Linux and macOS, and can provide:
+stacks. It is supported on Linux, Android, macOS and iOS, and can provide:
 
 - **MFi authentication** over the network
 - **A Wi-Fi access point**
-- **Bluetooth** as a vhci on Linux and to LIVI's own Bluetooth stack on macOS
+- **Bluetooth** as a vhci on Linux and to LIVI's own Bluetooth stack on Android, macOS and iOS
 
 Each one is enabled separately in the settings. While the dongle is not selected in the settings,
 LIVI turns its access point temporarily off to keep interference low.
+
+The second USB port of `imx6ul` dongles takes a phone for wired CarPlay and Android Auto.
 
 ## Firmware
 
 The provisioning tool probes for the required firmware.
 
-| Firmware                  | SoC             | Wi-Fi / Bluetooth | Wi-Fi                       | PHY rate   | Kernel |
-| ------------------------- | --------------- | ----------------- | --------------------------- | ---------- | ------ |
-| `imx6ul_iw416`            | NXP i.MX6UL     | NXP IW416         | Wi-Fi 4, 1x1, 5 GHz, 40 MHz | 150 Mbit/s | 7.3.8  |
-| `imx6ul_88w8987`          | NXP i.MX6UL     | NXP 88W8987       | Wi-Fi 5, 1x1, 5 GHz, 80 MHz | 433 Mbit/s | 7.3.8  |
-| `imx6ul_rtl8822cs`        | NXP i.MX6UL     | RTL8822CS         | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.3.8  |
-| `imx6ul_rtl8822bs`[^nobt] | NXP i.MX6UL     | RTL8822BS         | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.3.8  |
-| `imx6ul_bcm4354`[^nobt]   | NXP i.MX6UL     | BCM4354           | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.3.8  |
-| `v821b_aic8800d80`        | Allwinner V821B | AIC8800D80        | Wi-Fi 6, 1x1, 5 GHz, 80 MHz | 600 Mbit/s | 7.3.8  |
-| `ax520_aic8800d80`        | Axera AX520CE   | AIC8800D80        | Wi-Fi 6, 1x1, 5 GHz, 80 MHz | 600 Mbit/s | 7.3.8  |
+| Firmware                  | SoC             | Architecture | Wi-Fi / Bluetooth | Wi-Fi                       | PHY rate   | Kernel |
+| ------------------------- | --------------- | ------------ | ----------------- | --------------------------- | ---------- | ------ |
+| `imx6ul_iw416`            | NXP i.MX6UL     | ARMv7        | NXP IW416         | Wi-Fi 4, 1x1, 5 GHz, 40 MHz | 150 Mbit/s | 7.4    |
+| `imx6ul_88w8987`          | NXP i.MX6UL     | ARMv7        | NXP 88W8987       | Wi-Fi 5, 1x1, 5 GHz, 80 MHz | 433 Mbit/s | 7.4    |
+| `imx6ul_rtl8822cs`        | NXP i.MX6UL     | ARMv7        | RTL8822CS         | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.4    |
+| `imx6ul_rtl8822bs`[^nobt] | NXP i.MX6UL     | ARMv7        | RTL8822BS         | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.4    |
+| `imx6ul_bcm4354`[^nobt]   | NXP i.MX6UL     | ARMv7        | BCM4354           | Wi-Fi 5, 2x2, 5 GHz, 80 MHz | 867 Mbit/s | 7.4    |
+| `v821b_aic8800d80`        | Allwinner V821B | RISC-V 32    | AIC8800D80        | Wi-Fi 6, 1x1, 5 GHz, 80 MHz | 600 Mbit/s | 7.4    |
+| `ax520_aic8800d80`        | Axera AX520CE   | ARMv7        | AIC8800D80        | Wi-Fi 6, 1x1, 5 GHz, 80 MHz | 600 Mbit/s | 7.4    |
+| `x1600_aic8800d80`        | Ingenic X1600   | MIPS32       | AIC8800D80        | Wi-Fi 6, 1x1, 5 GHz, 80 MHz | 600 Mbit/s | 7.4    |
 
 [^nobt]: Wi-Fi only, the module's Bluetooth is not supported yet.
 

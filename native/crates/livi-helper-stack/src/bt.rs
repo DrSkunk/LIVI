@@ -4,14 +4,17 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 
-use livi_core_proto::aa_events::{AaHelperEvent, RemoteCommand};
+use livi_core_proto::aa_events::{AaHelperEvent, RemoteCommand, Track};
 use tokio::sync::{mpsc, watch};
 use zbus::Connection;
-use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use crate::BtError;
+use crate::bluez_device::{self, AGENT_PATH};
 use crate::pairing::Pairing;
+use crate::shared_sock::trust;
 
 pub use crate::bluetoothd::Wireless;
 
@@ -37,14 +40,16 @@ pub const IAP_CLIENT_UUID: &str = "00000000-deca-fade-deca-deafdecacafe";
 pub const CARPLAY_SERVICE_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
 pub const IAP_CHANNEL: u16 = 3;
 
-const ADAPTER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-const ADAPTER_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-const LET_GO_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const ADAPTER_WAIT: Duration = Duration::from_secs(20);
+const ADAPTER_POLL: Duration = Duration::from_millis(200);
+const LET_GO_WAIT: Duration = Duration::from_secs(1);
+const PAIRED_POLL: Duration = Duration::from_millis(250);
+const PAIRED_POLLS: usize = 120;
+const SERVICES_POLLS: usize = 20;
 
 const IAP_SERVER_PATH: &str = "/livi/cp/iap_server";
 const IAP_CLIENT_PATH: &str = "/livi/cp/iap_client";
 const CARPLAY_PATH: &str = "/livi/cp/carplay";
-const AGENT_PATH: &str = "/livi/cp/agent";
 
 const IAP_RECORD: &str = r#"<?xml version="1.0" encoding="UTF-8" ?>
 <record>
@@ -97,7 +102,7 @@ impl Profile {
     ) -> zbus::fdo::Result<()> {
         refuse_other_adapter(device.as_str(), &self.adapter)?;
         trust(conn, device.as_str()).await;
-        let peer_mac = mac_from_device_path(device.as_str());
+        let peer_mac = address(conn, device.as_str()).await;
         let fd = OwnedFd::from(fd);
         let _ = self.tx.send(IncomingConn { fd, peer_mac });
         Ok(())
@@ -121,15 +126,37 @@ impl Agent {
         passkey: Option<u32>,
     ) -> zbus::fdo::Result<()> {
         refuse_other_adapter(device.as_str(), &self.adapter)?;
-        let mac = mac_from_device_path(device.as_str());
-        let name = device_alias(conn, device.as_str()).await;
+        let mac = address(conn, device.as_str()).await;
+        let name = bluez_device::text(conn, device.as_str(), "Alias")
+            .await
+            .unwrap_or_default();
         if self.pairing.asked(&mac, &name, passkey).await {
+            if !self.pairing.dials(&mac) {
+                tokio::spawn(connect_after_pairing(conn.clone(), device.to_string()));
+            }
             Ok(())
         } else {
             Err(zbus::fdo::Error::AccessDenied(format!(
                 "pairing with {mac} declined"
             )))
         }
+    }
+
+    async fn pin(
+        &self,
+        conn: &Connection,
+        device: &ObjectPath<'_>,
+    ) -> Option<zbus::fdo::Result<String>> {
+        let mac = address(conn, device.as_str()).await;
+        if !self.pairing.dials(&mac) {
+            return None;
+        }
+        Some(
+            self.pairing
+                .pin(&mac)
+                .await
+                .ok_or_else(|| zbus::fdo::Error::AccessDenied(format!("no PIN for {mac}"))),
+        )
     }
 }
 
@@ -144,6 +171,9 @@ impl Agent {
         device: ObjectPath<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<String> {
+        if let Some(pin) = self.pin(conn, &device).await {
+            return pin;
+        }
         self.ask(conn, &device, None).await?;
         Ok("0000".into())
     }
@@ -152,11 +182,33 @@ impl Agent {
         device: ObjectPath<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<u32> {
+        if let Some(pin) = self.pin(conn, &device).await {
+            return pin?
+                .parse()
+                .map_err(|_| zbus::fdo::Error::AccessDenied("the PIN is no number".into()));
+        }
         self.ask(conn, &device, None).await?;
         Ok(0)
     }
-    fn display_passkey(&self, _device: ObjectPath<'_>, _passkey: u32, _entered: u16) {}
-    fn display_pin_code(&self, _device: ObjectPath<'_>, _pincode: String) {}
+    async fn display_passkey(
+        &self,
+        device: ObjectPath<'_>,
+        passkey: u32,
+        _entered: u16,
+        #[zbus(connection)] conn: &Connection,
+    ) {
+        let mac = address(conn, device.as_str()).await;
+        self.pairing.show(&mac, format!("{passkey:06}"));
+    }
+    async fn display_pin_code(
+        &self,
+        device: ObjectPath<'_>,
+        pincode: String,
+        #[zbus(connection)] conn: &Connection,
+    ) {
+        self.pairing
+            .show(&address(conn, device.as_str()).await, pincode);
+    }
     async fn request_confirmation(
         &self,
         device: ObjectPath<'_>,
@@ -170,26 +222,12 @@ impl Agent {
         device: ObjectPath<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<()> {
+        if self.pairing.dials(&address(conn, device.as_str()).await) {
+            return Ok(());
+        }
         self.ask(conn, &device, None).await
     }
     fn cancel(&self) {}
-}
-
-async fn device_alias(conn: &Connection, device: &str) -> String {
-    let answer = conn
-        .call_method(
-            Some("org.bluez"),
-            device,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.bluez.Device1", "Alias"),
-        )
-        .await;
-    answer
-        .ok()
-        .and_then(|m| m.body().deserialize::<OwnedVariant>().ok())
-        .and_then(|v| String::try_from(v).ok())
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,17 +254,7 @@ fn to_put_back(found: Found, alias: &str) -> Found {
 }
 
 async fn controllers(conn: &Connection) -> Result<Vec<(String, Found)>, BtError> {
-    let reply = conn
-        .call_method(
-            Some("org.bluez"),
-            "/",
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )
-        .await?;
-    let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>> =
-        reply.body().deserialize()?;
+    let objects = bluez_device::objects(conn).await?;
     let mut out = Vec::new();
     for (path, interfaces) in objects {
         let Some(props) = interfaces.get("org.bluez.Adapter1") else {
@@ -307,26 +335,57 @@ pub async fn let_go(conn: &Connection, adapter: &str, held: &Held) {
     }
 }
 
-fn refuse_other_adapter(device: &str, adapter: &str) -> zbus::fdo::Result<()> {
-    if device.starts_with(&format!("/org/bluez/{adapter}/")) {
-        return Ok(());
+async fn address(conn: &Connection, path: &str) -> String {
+    match bluez_device::text(conn, path, "Address").await {
+        Some(mac) => mac.to_uppercase(),
+        None => address_in(path),
     }
-    println!(
-        "[bt] {} came in over another controller than {adapter}, turned away",
-        mac_from_device_path(device)
-    );
-    Err(zbus::fdo::Error::AccessDenied(format!(
-        "LIVI listens on {adapter} only"
-    )))
 }
 
-fn mac_from_device_path(path: &str) -> String {
+fn address_in(path: &str) -> String {
     let tail = path.rsplit("/dev_").next().unwrap_or("");
     let parts: Vec<&str> = tail.split('_').collect();
     if parts.len() != 6 {
         return String::new();
     }
     parts.join(":").to_uppercase()
+}
+
+async fn connect_after_pairing(conn: Connection, path: String) {
+    let mut paired = 0;
+    for _ in 0..PAIRED_POLLS {
+        tokio::time::sleep(PAIRED_POLL).await;
+        match bluez_device::flag(&conn, &path, "Paired").await {
+            Some(true) => paired += 1,
+            Some(false) => continue,
+            None => return,
+        }
+        let read = bluez_device::flag(&conn, &path, "ServicesResolved").await == Some(true);
+        if !read && paired < SERVICES_POLLS {
+            continue;
+        }
+        let mac = address(&conn, &path).await;
+        trust(&conn, &path).await;
+        match crate::reconnect::page(&conn, &path, None).await {
+            Err(e) if e.to_string().contains("InProgress") => continue,
+            Err(e) => println!("[bt] {mac} not connected after pairing: {e}"),
+            Ok(()) => println!("[bt] {mac} connected after pairing"),
+        }
+        return;
+    }
+}
+
+fn refuse_other_adapter(device: &str, adapter: &str) -> zbus::fdo::Result<()> {
+    if device.starts_with(&format!("/org/bluez/{adapter}/")) {
+        return Ok(());
+    }
+    println!(
+        "[bt] {} came in over another controller than {adapter}, turned away",
+        address_in(device)
+    );
+    Err(zbus::fdo::Error::AccessDenied(format!(
+        "LIVI listens on {adapter} only"
+    )))
 }
 
 async fn register_profile(
@@ -378,14 +437,7 @@ pub async fn start(
         &(ObjectPath::try_from(AGENT_PATH)?, "KeyboardDisplay"),
     )
     .await?;
-    conn.call_method(
-        Some("org.bluez"),
-        "/org/bluez",
-        Some("org.bluez.AgentManager1"),
-        "RequestDefaultAgent",
-        &(ObjectPath::try_from(AGENT_PATH)?,),
-    )
-    .await?;
+    bluez_device::answer_pairings(&conn).await?;
 
     let adapter_path = format!("/org/bluez/{adapter}");
     wait_for_adapter(&conn, &adapter_path).await?;
@@ -519,7 +571,7 @@ async fn set_prop_within(
     path: &str,
     name: &str,
     value: Variant<'_>,
-    patience: std::time::Duration,
+    patience: Duration,
 ) -> Result<(), BtError> {
     let deadline = std::time::Instant::now() + patience;
     loop {
@@ -540,21 +592,6 @@ async fn set_prop_within(
             }
             Err(e) => return Err(e.into()),
         }
-    }
-}
-
-async fn trust(conn: &Connection, device: &str) {
-    let set = conn
-        .call_method(
-            Some("org.bluez"),
-            device,
-            Some("org.freedesktop.DBus.Properties"),
-            "Set",
-            &("org.bluez.Device1", "Trusted", Variant::from(true)),
-        )
-        .await;
-    if let Err(e) = set {
-        println!("[bt] {device}: not marked trusted: {e}");
     }
 }
 
@@ -639,14 +676,15 @@ struct HfpProfile {
 
 #[zbus::interface(name = "org.bluez.Profile1")]
 impl HfpProfile {
-    fn new_connection(
+    async fn new_connection(
         &self,
         device: ObjectPath<'_>,
         fd: zbus::OwnedFd,
         _options: HashMap<String, OwnedVariant>,
+        #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<()> {
         refuse_other_adapter(device.as_str(), &self.adapter)?;
-        let mac = mac_from_device_path(device.as_str());
+        let mac = address(conn, device.as_str()).await;
         println!("[hfp] connection from {mac}");
         self.hfp.accept(OwnedFd::from(fd), mac);
         Ok(())
@@ -783,12 +821,14 @@ impl MprisRoot {
 pub struct MprisPlayer {
     events: crate::livi_sock::Broadcaster,
     status: std::sync::Arc<std::sync::Mutex<String>>,
+    track: std::sync::Arc<std::sync::Mutex<Track>>,
 }
 
 #[derive(Clone)]
 pub struct MediaPlayerHandle {
     conn: Connection,
     status: std::sync::Arc<std::sync::Mutex<String>>,
+    track: std::sync::Arc<std::sync::Mutex<Track>>,
 }
 
 impl MediaPlayerHandle {
@@ -811,6 +851,22 @@ impl MediaPlayerHandle {
                 .get()
                 .await
                 .playback_status_changed(iface.signal_emitter())
+                .await;
+        }
+    }
+
+    pub async fn set_track(&self, track: Track) {
+        *self.track.lock().unwrap() = track;
+        if let Ok(iface) = self
+            .conn
+            .object_server()
+            .interface::<_, MprisPlayer>(PLAYER_PATH)
+            .await
+        {
+            let _ = iface
+                .get()
+                .await
+                .metadata_changed(iface.signal_emitter())
                 .await;
         }
     }
@@ -875,7 +931,15 @@ impl MprisPlayer {
 
     #[zbus(property, name = "Metadata")]
     fn metadata(&self) -> HashMap<String, OwnedVariant> {
-        HashMap::new()
+        let track = self.track.lock().unwrap().clone();
+        [
+            ("xesam:title", Variant::from(track.title)),
+            ("xesam:artist", Variant::from(vec![track.artist])),
+            ("xesam:album", Variant::from(track.album)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_string(), value.try_to_owned().ok()?)))
+        .collect()
     }
 
     #[zbus(property, name = "Volume")]
@@ -935,6 +999,7 @@ pub async fn start_media_player(
     events: crate::livi_sock::Broadcaster,
 ) -> Result<MediaPlayerHandle, BtError> {
     let status = std::sync::Arc::new(std::sync::Mutex::new("Playing".to_string()));
+    let track = std::sync::Arc::<std::sync::Mutex<Track>>::default();
     conn.object_server().at(PLAYER_PATH, MprisRoot).await?;
     conn.object_server()
         .at(
@@ -942,6 +1007,7 @@ pub async fn start_media_player(
             MprisPlayer {
                 events,
                 status: status.clone(),
+                track: track.clone(),
             },
         )
         .await?;
@@ -975,6 +1041,7 @@ pub async fn start_media_player(
     Ok(MediaPlayerHandle {
         conn: conn.clone(),
         status,
+        track,
     })
 }
 
@@ -1025,6 +1092,15 @@ mod tests {
         assert!(refuse_other_adapter(phone, "hci2").is_ok());
         assert!(refuse_other_adapter(phone, "hci0").is_err());
         assert!(refuse_other_adapter("/org/bluez/hci10/dev_0C_6A_C4_4E_F3_2A", "hci1").is_err());
+    }
+
+    #[test]
+    fn the_path_tells_the_address_when_bluez_does_not() {
+        assert_eq!(
+            address_in("/org/bluez/hci0/dev_02_11_22_33_44_5a"),
+            "02:11:22:33:44:5A"
+        );
+        assert_eq!(address_in("/org/bluez/hci0"), "");
     }
 
     fn found(alias: &str, discoverable: bool) -> Found {

@@ -107,6 +107,12 @@ impl Projection {
     }
 
     fn press(&mut self, key: Key, down: bool) {
+        if let Key::Navigate(place) = key {
+            if down {
+                self.navigate(place);
+            }
+            return;
+        }
         if key == Key::ClusterLayout {
             if down && self.cluster.step(1) {
                 self.cluster_changed();
@@ -130,6 +136,26 @@ impl Projection {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn navigate(&self, place: Place) {
+        let cfg = self.hub.config();
+        match self.active().map(|s| s.link) {
+            Some(Link::Cp(_)) => {
+                if let Some(url) = places::route_url(&cfg, place) {
+                    let _ = self.pages.send("/projection".into());
+                    self.open_app(&url);
+                }
+            }
+            Some(Link::Aa(id)) => {
+                if let Some(uri) = places::geo_uri(&cfg, place) {
+                    let _ = self.pages.send("/projection".into());
+                    self.open_app("maps");
+                    self.aa.session(id, SessionCmd::Navigate(uri));
+                }
+            }
+            Some(Link::Ap(_)) | None => {}
         }
     }
 
@@ -195,7 +221,10 @@ impl Projection {
             Key::Phone(button) => StackCmd::Telephony(button),
             Key::VoiceAssistant => StackCmd::Siri,
             Key::ClusterContent => StackCmd::NextClusterContent,
-            Key::CycleSession | Key::VoiceAssistantRelease | Key::ClusterLayout => return,
+            Key::Navigate(_)
+            | Key::CycleSession
+            | Key::VoiceAssistantRelease
+            | Key::ClusterLayout => return,
         };
         self.cp.stack(id, cmd);
         if key == Key::SelectDown {
@@ -251,7 +280,10 @@ impl Projection {
                 9 => Command::PhoneKey9,
                 _ => return,
             },
-            (Key::CycleSession | Key::ClusterLayout | Key::ClusterContent, _) => return,
+            (
+                Key::Navigate(_) | Key::CycleSession | Key::ClusterLayout | Key::ClusterContent,
+                _,
+            ) => return,
         };
         self.aa.session(id, SessionCmd::Command(command));
         if key == Key::SelectDown {

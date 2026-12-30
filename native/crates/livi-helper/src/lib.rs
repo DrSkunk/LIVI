@@ -9,9 +9,12 @@ pub mod bt_dongle;
 pub mod dongle;
 pub mod in_process;
 pub mod link;
+mod link_phone;
 pub mod mfi;
 #[cfg(feature = "uart-module")]
 pub mod uart_module;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod web;
 pub mod wired;
 #[cfg(target_os = "android")]
 pub mod wireless;

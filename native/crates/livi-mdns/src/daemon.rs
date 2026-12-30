@@ -6,11 +6,14 @@ use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
+use crate::responder::name_to_index;
 use crate::wire::{self as mdns, Name};
 
 const MAX_IF: usize = 8;
 const POLL_MS: libc::c_int = 2000;
+const LOOK: Duration = Duration::from_secs(2);
 
 pub fn run(args: &[String]) -> ExitCode {
     let Some((host, ifnames)) = args.split_first() else {
@@ -21,6 +24,10 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("usage: mdnsd <name> <iface>...  (1..{MAX_IF} interfaces)");
         return ExitCode::FAILURE;
     }
+    serve(host, || ifnames.to_vec())
+}
+
+pub fn serve(host: &str, ifaces: impl Fn() -> Vec<String>) -> ExitCode {
     let name = Name::new(host);
 
     let fd = match bind_socket() {
@@ -30,24 +37,31 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut joined = vec![false; ifnames.len()];
+    let mut ifnames = Vec::new();
+    let mut joined: Vec<(libc::c_uint, Ipv4Addr)> = Vec::new();
+    let mut looked: Option<Instant> = None;
 
     let mut packet = [0u8; 1500];
     loop {
-        for (i, iface) in ifnames.iter().enumerate() {
-            if joined[i] {
-                continue;
+        if looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            looked = Some(Instant::now());
+            ifnames = ifaces();
+            let mut present = Vec::new();
+            for iface in &ifnames {
+                let (Some(index), Some(addr)) = (name_to_index(iface), iface_ipv4(iface)) else {
+                    continue;
+                };
+                if !joined.contains(&(index, addr)) {
+                    if !join_group(&fd, addr) {
+                        continue;
+                    }
+                    let announce = mdns::build_answer(&name, 0, addr, false, true, true);
+                    send_multicast(&fd, addr, &announce);
+                    println!("[mdnsd] {host}.local -> {addr} on {iface}");
+                }
+                present.push((index, addr));
             }
-            let Some(addr) = iface_ipv4(iface) else {
-                continue;
-            };
-            if !join_group(&fd, addr) {
-                continue;
-            }
-            joined[i] = true;
-            let announce = mdns::build_answer(&name, 0, addr, false, true, true);
-            send_multicast(&fd, addr, &announce);
-            println!("[mdnsd] {host}.local -> {addr} on {iface}");
+            joined = present;
         }
 
         let mut poll = libc::pollfd {
@@ -140,7 +154,7 @@ fn join_group(fd: &OwnedFd, via: Ipv4Addr) -> bool {
         },
     };
     // SAFETY: fd is open for the call and mreq is a valid ip_mreq of the given size.
-    unsafe {
+    let joined = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::IPPROTO_IP,
@@ -148,7 +162,8 @@ fn join_group(fd: &OwnedFd, via: Ipv4Addr) -> bool {
             &raw const mreq as *const libc::c_void,
             size_of::<libc::ip_mreq>() as libc::socklen_t,
         ) == 0
-    }
+    };
+    joined || std::io::Error::last_os_error().raw_os_error() == Some(libc::EADDRINUSE)
 }
 
 fn receive(fd: &OwnedFd, buf: &mut [u8]) -> Option<(usize, libc::sockaddr_in, libc::c_uint)> {

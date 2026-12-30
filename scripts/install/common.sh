@@ -127,7 +127,7 @@ livi_pick_channel() {
 # livi_fetch_appimage <dest> [source]
 # source is an optional local path or http(s) URL, otherwise the picked channel.
 livi_fetch_appimage() {
-  local dest="$1" src="${2:-}" arch url sha tmp
+  local dest="$1" src="${2:-}" arch json url sha tmp
   mkdir -p "$(dirname "$dest")"
   tmp="$dest.download"
 
@@ -145,10 +145,12 @@ livi_fetch_appimage() {
   else
     arch="$(livi_asset_arch)" || return 1
     echo "→ Fetching the latest $LIVI_CHANNEL build for $arch"
-    read -r url sha < <(curl -fsSL "$LIVI_RELEASE_API" | awk -F'"' -v want="linux-${arch}.AppImage" '
+    json="$(curl -fsSL --retry 3 --connect-timeout 10 "$LIVI_RELEASE_API")" && [ -n "$json" ] \
+      || { echo "Error: GitHub API request failed" >&2; return 1; }
+    read -r url sha < <(awk -F'"' -v want="linux-${arch}.AppImage" '
       /"digest":/ { d = $4 }
       /"browser_download_url":/ && index($4, want) { sub(/^sha256:/, "", d); print $4, d; exit }
-    ') || true
+    ' <<< "$json") || true
     if [ -z "${url:-}" ]; then
       echo "Error: no ${arch} AppImage in the latest $LIVI_CHANNEL build" >&2
       return 1
@@ -374,8 +376,31 @@ livi_apply_hdmi_pr() {
   fi
   if ! bash "$script" --edid "$edid"; then
     echo "   display setup did not complete, the panel stays as it is"
+    return 0
   fi
-  return 0
+  livi_apply_color_profile "$appimage" "${LIVI_HDMI_PR_EDID%.edid}.icc"
+}
+
+livi_apply_color_profile() {
+  local appimage="$1" name="$2" icc core current profile cfg
+  icc="$LIVI_LIB_DIR/../../assets/$LIVI_DISPLAYS_DIR/$name"
+  [ -f "$icc" ] || icc="$(livi_fetch_resource "$appimage" "$LIVI_DISPLAYS_DIR/$name" \
+    "assets/$LIVI_DISPLAYS_DIR/$name")" || return 0
+
+  livi_require_jq || return 1
+  current="$(livi_app_config_jq '.displayProfile.main.name? // ""' -r)"
+  case "$current" in
+    ""|"$name") ;;
+    *) echo "   keeping the color profile $current"; return 0 ;;
+  esac
+
+  echo "→ Setting the color profile $name"
+  core="$(livi_fetch_resource "$appimage" core/livi-core core/livi-core)" \
+    && profile="$("$core" color-profile "$icc")" \
+    && cfg="$(livi_app_config_jq '.displayProfile.main = $p' --argjson p "$profile")" \
+    || { echo "   the color profile could not be set, import it in the settings"; return 0; }
+  mkdir -p "$(dirname "$LIVI_APP_CONFIG")"
+  printf '%s\n' "$cfg" > "$LIVI_APP_CONFIG"
 }
 
 LIVI_SKIPPED=()

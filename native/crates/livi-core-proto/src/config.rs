@@ -5,10 +5,17 @@
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
-use crate::state::PerScreen;
+use crate::state::{PerScreen, Screen};
 
 pub const WIFI_PASSWORD_MIN: usize = 8;
 pub const WIFI_PASSWORD_MAX: usize = 63;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ColorProfile {
+    pub name: String,
+    pub table: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +43,10 @@ pub struct Config {
     pub bind_shell: bool,
     pub pairing_enabled: bool,
     pub kuksa_uri: String,
+    pub home_address: Address,
+    pub destination_address: Address,
+    pub nav_app: NavApp,
+    pub nav_app_url: String,
     pub kuksa_signals: std::collections::BTreeMap<String, String>,
 
     pub car_play_source_version: String,
@@ -158,6 +169,7 @@ pub struct Config {
     pub dab_gain_auto: bool,
     pub dab_gain_db: f64,
     pub dab_ppm: i32,
+    pub dab_logos_online: bool,
     pub fm_deemphasis_us: u32,
 
     pub minidsp: MiniDspConfig,
@@ -193,11 +205,12 @@ pub struct Config {
     pub screen_height_mm: PerScreen<u32>,
     pub view_area: PerScreen<ViewArea>,
 
-    pub display_gamma: f64,
-    pub display_contrast: f64,
-    pub display_color_r: f64,
-    pub display_color_g: f64,
-    pub display_color_b: f64,
+    pub display_gamma: PerScreen<f64>,
+    pub display_contrast: PerScreen<f64>,
+    pub display_color_r: PerScreen<f64>,
+    pub display_color_g: PerScreen<f64>,
+    pub display_color_b: PerScreen<f64>,
+    pub display_profile: PerScreen<ColorProfile>,
     pub touch_calibration: std::collections::BTreeMap<String, TouchCalibration>,
 
     pub camera_id: String,
@@ -403,6 +416,16 @@ pub enum SpeedUnit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum NavApp {
+    AppleMaps,
+    GoogleMaps,
+    Waze,
+    LastUsed,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DockPosition {
     Auto,
     Side,
@@ -509,6 +532,26 @@ impl EvConnectorType {
         ALL.iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
             .map(|(_, t)| *t)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Address {
+    pub street: String,
+    pub postal_code: String,
+    pub city: String,
+    pub country: String,
+}
+
+impl Address {
+    pub fn line(&self) -> String {
+        let joined = |parts: &[&str], between: &str| {
+            let parts = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty());
+            parts.collect::<Vec<_>>().join(between)
+        };
+        let town = joined(&[&self.postal_code, &self.city], " ");
+        joined(&[&self.street, &town, &self.country], ", ")
     }
 }
 
@@ -703,6 +746,8 @@ pub struct KeyBindings {
     pub knob_down: String,
 
     pub home: String,
+    pub navigate_home: String,
+    pub navigate_destination: String,
     pub cycle_session: String,
     pub cluster_layout: String,
     pub cluster_content: String,
@@ -760,6 +805,17 @@ pub const NIGHT_MODE_KEYS: [&str; 4] = [
 ];
 
 impl Config {
+    pub fn correction(&self, screen: Screen) -> [f64; 5] {
+        [
+            &self.display_gamma,
+            &self.display_contrast,
+            &self.display_color_r,
+            &self.display_color_g,
+            &self.display_color_b,
+        ]
+        .map(|values| *values.get(screen))
+    }
+
     pub fn night_modes(&self) -> [bool; 4] {
         [
             self.main_ui_night_mode,
@@ -857,6 +913,7 @@ pub fn defaults() -> Config {
         cluster: false,
         aux: false,
     };
+    let neutral = PerScreen::all(1.0);
     let main_only = PerScreen {
         main: true,
         cluster: false,
@@ -891,6 +948,10 @@ pub fn defaults() -> Config {
         bind_shell: false,
         pairing_enabled: true,
         kuksa_uri: String::new(),
+        home_address: Address::default(),
+        destination_address: Address::default(),
+        nav_app: NavApp::AppleMaps,
+        nav_app_url: "maps://?daddr={address}".into(),
         kuksa_signals: Default::default(),
         car_play_source_version: "950.7.1".into(),
         car_play_mfi_power_gpio: -1,
@@ -990,6 +1051,7 @@ pub fn defaults() -> Config {
         dab_gain_db: 19.7,
         dab_ppm: 0,
         minidsp: default_minidsp(),
+        dab_logos_online: true,
         fm_deemphasis_us: 50,
         auto_conn: true,
         auto_switch_on_reverse: true,
@@ -1015,11 +1077,12 @@ pub fn defaults() -> Config {
         screen_width_mm: PerScreen::default(),
         screen_height_mm: PerScreen::default(),
         view_area: PerScreen::default(),
-        display_gamma: 1.0,
-        display_contrast: 1.0,
-        display_color_r: 1.0,
-        display_color_g: 1.0,
-        display_color_b: 1.0,
+        display_gamma: neutral,
+        display_contrast: neutral,
+        display_color_r: neutral,
+        display_color_g: neutral,
+        display_color_b: neutral,
+        display_profile: PerScreen::default(),
         touch_calibration: Default::default(),
         camera_id: String::new(),
         camera: main_only,
@@ -1124,6 +1187,8 @@ fn default_bindings() -> KeyBindings {
         knob_up: key(""),
         knob_down: key(""),
         home: key("h"),
+        navigate_home: key(""),
+        navigate_destination: key(""),
         cycle_session: key("s"),
         cluster_layout: key("t"),
         cluster_content: key("z"),

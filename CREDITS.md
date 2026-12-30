@@ -56,6 +56,14 @@ nusb is dual-licensed under the **MIT OR Apache-2.0** license.
 
 https://github.com/kevinmehall/nusb
 
+### Little CMS
+
+This application bundles **Little CMS** (compiled into the `livi-core` binary on Linux, which reads ICC color profiles with it).
+
+Little CMS is licensed under the **MIT License**, Copyright Marti Maria Saguer.
+
+https://www.littlecms.com/
+
 ### Eclipse KUKSA protocol definitions
 
 This application bundles the **kuksa.val.v2** protobuf definitions of Eclipse KUKSA (compiled into `livi-core`, which talks to the KUKSA Databroker).
@@ -63,6 +71,14 @@ This application bundles the **kuksa.val.v2** protobuf definitions of Eclipse KU
 They are licensed under the **Apache License 2.0**, Copyright Contributors to the Eclipse Foundation.
 
 https://github.com/eclipse-kuksa/kuksa-proto
+
+### iso-codes
+
+This application bundles a list of region codes (`native/crates/livi-core/src/radio/regions.txt`, compiled into `livi-core`), taken from the ISO 3166-2 data of the Debian iso-codes project, shortened and extended by a few German abbreviations.
+
+iso-codes is licensed under the **GNU Lesser General Public License 2.1 or later (LGPL-2.1-or-later)**.
+
+https://salsa.debian.org/iso-codes-team/iso-codes
 
 ### COVESA Vehicle Signal Specification
 

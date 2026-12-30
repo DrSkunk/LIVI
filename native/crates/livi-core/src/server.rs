@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use livi_core_proto::PROTOCOL;
 use livi_core_proto::apply;
-use livi_core_proto::config::Config;
+use livi_core_proto::config::{ColorProfile, Config};
 use livi_core_proto::frame::{Decoder, FrameError, encode};
 use livi_core_proto::message::{Action, FromCore, MediaControl, OsUpdateCommand, ToCore};
-use livi_core_proto::state::{NowPlaying, Protocol};
+use livi_core_proto::state::{Front, Interaction, NowPlaying, Protocol, Screen};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
@@ -25,16 +25,18 @@ use crate::cd::CdAsk;
 use crate::devices::Shared;
 use crate::dongle::LinkSpeedViewer;
 use crate::files::config_file::ConfigFile;
-use crate::files::status_file::Activity;
 use crate::games::GamesAsk;
 use crate::gnss::clock::Pick;
 use crate::hub::{Frame, Hub};
 use crate::line::LineAsk;
 use crate::local::FilesAsk;
+use crate::media::Activity;
 use crate::minidsp::MiniDspAsk;
 use crate::network::{Join, NetworkAsk};
 use crate::projection::{UiCommand, UiSenders};
 use crate::radio::{Band, RadioAsk, Station};
+use crate::service::Service;
+use crate::system::bluetooth;
 use crate::update::UpdateAsk;
 
 /// Sliders send every 100 ms, each NOR flash save takes longer and wears it.
@@ -83,6 +85,9 @@ pub struct Core {
     os_update_asks: std::sync::Mutex<Option<mpsc::Receiver<OsUpdateCommand>>>,
     network: tokio::sync::mpsc::UnboundedSender<NetworkAsk>,
     network_asks: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<NetworkAsk>>>,
+    jwt_dir: PathBuf,
+    profile_dir: PathBuf,
+    pub service: Service,
     pub shared: Shared,
 }
 
@@ -111,7 +116,7 @@ impl Core {
             relaunch: std::sync::Mutex::new(None),
             wifi_asks: std::sync::OnceLock::new(),
             ui_path: watch::channel(String::new()).0,
-            open_page: broadcast::channel(8).0,
+            open_page: asks.pages.clone(),
             #[cfg(feature = "kuksa")]
             to_car: broadcast::channel(64).0,
             asks,
@@ -123,6 +128,9 @@ impl Core {
             os_update_asks: std::sync::Mutex::new(Some(os_update_asks)),
             network,
             network_asks: std::sync::Mutex::new(Some(network_asks)),
+            jwt_dir: PathBuf::new(),
+            profile_dir: PathBuf::new(),
+            service: Service::default(),
             shared: Shared::new(PathBuf::new()),
         }
     }
@@ -173,12 +181,31 @@ impl Core {
             .map_err(|_| "network settings are not available".to_string())
     }
 
+    pub fn link_speed_viewers(&self) -> watch::Receiver<usize> {
+        self.asks.link_speed_viewers.subscribe()
+    }
+
     pub fn ap_ready(&self) -> &watch::Sender<bool> {
         &self.asks.ap_ready
     }
 
     pub fn with_mfi(mut self, dir: PathBuf) -> Self {
         self.mfi_dir = dir;
+        self
+    }
+
+    pub fn with_jwt(mut self, dir: PathBuf) -> Self {
+        self.jwt_dir = dir;
+        self
+    }
+
+    pub fn with_service(mut self, dir: PathBuf) -> Self {
+        self.service = Service::new(dir);
+        self
+    }
+
+    pub fn with_profiles(mut self, dir: PathBuf) -> Self {
+        self.profile_dir = dir;
         self
     }
 
@@ -212,6 +239,15 @@ impl Core {
             .await
     }
 
+    async fn set_color_profile(&self, screen: Screen, profile: ColorProfile) -> Result<(), String> {
+        let mut all = self.hub.config().display_profile;
+        *all.get_mut(screen) = profile;
+        self.set_config(&serde_json::json!({ "displayProfile": all }))
+            .await?;
+        crate::color_profile::tidy(&self.profile_dir, &all);
+        Ok(())
+    }
+
     pub async fn set_config(&self, patch: &Value) -> Result<(), String> {
         let _one_at_a_time = self.config_writes.lock().await;
         let next = self.config_saves.file.patch(&self.hub.config(), patch)?;
@@ -242,7 +278,7 @@ impl Core {
         self.asks.activity.clone()
     }
 
-    fn ask_update(&self, ask: UpdateAsk) -> Result<(), String> {
+    pub fn ask_update(&self, ask: UpdateAsk) -> Result<(), String> {
         let system = self.hub.watch().borrow().system.clone();
         let os = &system.os_update;
         if matches!(ask, UpdateAsk::Download | UpdateAsk::Install)
@@ -281,6 +317,16 @@ impl Core {
             .get()
             .and_then(|asks| asks.send(ask).ok())
             .ok_or_else(|| "the Wi-Fi client is not available".to_string())
+    }
+
+    fn bluetooth(&self, mac: String, what: bluetooth::Do) -> Result<(), String> {
+        tokio::spawn(bluetooth::act(
+            self.hub.clone(),
+            self.shared.clone(),
+            mac,
+            what,
+        ));
+        Ok(())
     }
 
     fn ask_radio(&self, ask: RadioAsk) -> Result<(), String> {
@@ -331,7 +377,9 @@ impl Core {
     }
 
     fn local_video(&self) -> bool {
-        self.hub.watch().borrow().files.video
+        let state = self.hub.watch();
+        let s = state.borrow();
+        s.files.video && s.front.main != Front::Projection
     }
 
     fn ask_files(&self, ask: FilesAsk) -> Result<(), String> {
@@ -406,7 +454,7 @@ impl Core {
         result
     }
 
-    async fn act(&self, action: Action) -> Result<(), String> {
+    pub async fn act(&self, action: Action) -> Result<(), String> {
         if matches!(
             action,
             Action::DabPause
@@ -459,6 +507,35 @@ impl Core {
                 crate::mfi::remove(&self.mfi_dir, file)?;
                 self.refresh_mfi().await
             }
+            Action::ImportColorProfile { screen, path } => {
+                let (dir, source) = (self.profile_dir.clone(), PathBuf::from(path));
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::color_profile::import(&dir, &source)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                self.hub.update(|s| {
+                    *s.system.color_profile_error.get_mut(screen) = read.as_ref().err().cloned();
+                });
+                self.set_color_profile(screen, read?).await
+            }
+            Action::RemoveColorProfile { screen } => {
+                self.hub
+                    .update(|s| *s.system.color_profile_error.get_mut(screen) = None);
+                self.set_color_profile(screen, ColorProfile::default())
+                    .await
+            }
+            Action::CreateApiToken => {
+                let token = crate::vehicle::viss::auth::issue(&self.jwt_dir)?;
+                self.hub.update(|s| s.api_token = Some(token));
+                Ok(())
+            }
+            Action::DeleteApiToken => {
+                crate::vehicle::viss::auth::revoke(&self.jwt_dir)?;
+                self.hub.update(|s| s.api_token = None);
+                Ok(())
+            }
+            Action::ResetService => self.service.reset(&self.hub),
             Action::DabScan => self.ask_radio(RadioAsk::Scan(Band::Dab)),
             Action::WifiScan => self.ask_wifi(crate::system::wifi_client::WifiAsk::Scan),
             Action::WifiConnect { ssid, password } => {
@@ -469,6 +546,7 @@ impl Core {
             }
             Action::FmScan => self.ask_radio(RadioAsk::Scan(Band::Fm)),
             Action::DabStopScan => self.ask_radio(RadioAsk::StopScan),
+            Action::DabRefreshLogos => self.ask_radio(RadioAsk::RefreshLogos),
             Action::DabPlay { service_id } => {
                 self.ask_radio(RadioAsk::Play(Station::dab(service_id)))
             }
@@ -607,9 +685,55 @@ impl Core {
                 tokio::spawn(self.shared.clone().connect_paired(id));
                 Ok(())
             }
+            Action::BtScan => {
+                tokio::spawn(bluetooth::scan(self.hub.clone(), self.shared.clone()));
+                Ok(())
+            }
+            Action::BtPair { mac } => self.bluetooth(mac, bluetooth::Do::Pair),
+            Action::BtConnect { mac } => self.bluetooth(mac, bluetooth::Do::Connect),
+            Action::BtDisconnect { mac } => self.bluetooth(mac, bluetooth::Do::Disconnect),
+            Action::BtPin { pin } => {
+                self.hub.update(|s| s.system.bluetooth.pin = None);
+                tokio::spawn(bluetooth::enter_pin(self.shared.clone(), pin));
+                Ok(())
+            }
+            Action::BtForget { mac } => {
+                let known = self
+                    .hub
+                    .watch()
+                    .borrow()
+                    .devices
+                    .iter()
+                    .any(|d| d.id.eq_ignore_ascii_case(&mac));
+                if known {
+                    let _ = self.asks.commands.send(UiCommand::ForgetDevice(mac));
+                } else {
+                    tokio::spawn(bluetooth::forget(
+                        self.hub.clone(),
+                        self.shared.clone(),
+                        mac,
+                    ));
+                }
+                Ok(())
+            }
             Action::AnswerPairing { id, accept } => {
                 self.hub.update(|s| crate::pairing::close(s, id));
-                tokio::spawn(crate::pairing::answer(self.shared.clone(), id, accept));
+                let answer = if accept { "yes" } else { "no" };
+                tokio::spawn(crate::pairing::answer(self.shared.clone(), id, answer));
+                Ok(())
+            }
+            Action::AnswerRestart { accept } => {
+                let mut asked = false;
+                self.hub.update(|s| {
+                    if matches!(s.interaction, Some(Interaction::Restart { .. })) {
+                        asked = true;
+                        self.restart.fetch_or(accept, Ordering::SeqCst);
+                        s.interaction = None;
+                    }
+                });
+                if asked && accept {
+                    self.quit.notify_one();
+                }
                 Ok(())
             }
             Action::ApplySettings => {
@@ -809,7 +933,7 @@ fn music_url(app: &NowPlaying) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use livi_core_proto::patch::PatchOp;
     use livi_core_proto::state::{Front, PerScreen, State};
     use serde_json::json;
@@ -874,7 +998,7 @@ mod tests {
         (core, path)
     }
 
-    fn start_with_asks(
+    pub(crate) fn start_with_asks(
         dir: &TempDir,
     ) -> (
         Arc<Core>,
@@ -910,6 +1034,7 @@ mod tests {
             library: Default::default(),
             interaction: None,
             cameras: Vec::new(),
+            api_token: None,
             mfi: Default::default(),
             minidsp: Default::default(),
             network: Default::default(),

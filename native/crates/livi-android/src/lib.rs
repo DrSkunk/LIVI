@@ -15,6 +15,7 @@ mod planes;
 mod storage;
 mod update;
 mod volume;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -61,6 +62,11 @@ fn start(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     livi_ui::set_now_playing_sink(|now| {
         if let Err(e) = now_playing(now) {
             eprintln!("[android] now playing: {e}");
+        }
+    });
+    livi_ui::set_copier(|text| {
+        if let Err(e) = copy(text) {
+            eprintln!("[android] clipboard: {e}");
         }
     });
     livi_ui::set_projection_sink(|projection| {
@@ -126,7 +132,9 @@ fn core(app: &AndroidApp) -> Result<PathBuf, String> {
         lockdown: files.join("lockdown"),
         net: net(),
         phones,
+        close_phones: Arc::new(bluetooth::close),
         hotspot: Arc::new(hotspot::open),
+        close_hotspot: Arc::new(hotspot::close),
         drop_phone,
         page_phone,
         bt_keys: files.join("bluetooth-keys"),
@@ -144,6 +152,7 @@ fn core(app: &AndroidApp) -> Result<PathBuf, String> {
         }),
         ..Resources::in_process()
     };
+    web::start(&paths, &files.join("update"));
     livi_core::removable::provide(Box::new(storage::Shared));
     let instance = Instance::claim(paths)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -238,6 +247,19 @@ fn now_playing(now: &livi_ui::NowPlaying) -> jni::errors::Result<()> {
                 JValue::Int(width),
                 JValue::Int(height),
             ],
+        )
+        .map(drop)
+    })
+}
+
+fn copy(text: &str) -> jni::errors::Result<()> {
+    activity::with(|env, activity| {
+        let text = env.new_string(text)?;
+        env.call_method(
+            activity,
+            jni_str!("copy"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&text)],
         )
         .map(drop)
     })
@@ -356,6 +378,15 @@ extern "system" fn Java_dev_fio_livi_LiviActivity_media<'caller>(
     control: jint,
 ) {
     let _ = slint::invoke_from_event_loop(move || livi_ui::media(control));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_fio_livi_LiviActivity_seekStep<'caller>(
+    _env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    steps: jint,
+) {
+    let _ = slint::invoke_from_event_loop(move || livi_ui::seek_step(steps));
 }
 
 fn module_address() -> Option<String> {

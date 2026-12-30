@@ -359,6 +359,7 @@ mod tests {
             files: Default::default(),
             library: Default::default(),
             cameras: Vec::new(),
+            api_token: None,
             mfi: Default::default(),
             minidsp: Default::default(),
             network: Default::default(),

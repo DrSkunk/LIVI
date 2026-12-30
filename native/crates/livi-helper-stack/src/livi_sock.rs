@@ -341,7 +341,7 @@ pub async fn pump_artwork(
             continue;
         }
         let art = HelperKind::NowPlaying(NowPlayingPatch {
-            artwork: Some(STANDARD.encode(&data)),
+            artwork: Some(STANDARD.encode(&data).into()),
             ..Default::default()
         });
         bcast.push_json(ident.lock().unwrap().tagged(art));
@@ -404,11 +404,7 @@ pub async fn device_disconnect(bus: &Bus, _adapter: &str, _mac: &str) -> Result<
 
 #[cfg(feature = "bluez")]
 pub async fn device_disconnect(bus: &Bus, adapter: &str, mac: &str) -> Result<(), BtError> {
-    let path = format!(
-        "/org/bluez/{}/dev_{}",
-        adapter,
-        mac.replace(':', "_").to_uppercase()
-    );
+    let path = crate::bluez_device::path(bus, adapter, mac).await;
     bus.call_method(
         Some("org.bluez"),
         path.as_str(),

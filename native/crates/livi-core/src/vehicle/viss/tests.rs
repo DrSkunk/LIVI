@@ -160,6 +160,26 @@ async fn a_websocket_client_reads_sets_and_follows() {
 }
 
 #[tokio::test]
+async fn the_current_cover_is_served_as_an_image() {
+    let dir = TempDir::new();
+    let (viss, _inputs, tx) = viss(&dir, json!({}));
+    let cover = STANDARD.encode([0xff, 0xd8, 0xff, 1]);
+    let path = image_path(&cover);
+    tx.send_modify(|s| s.now_playing.artwork = Some(cover.into()));
+    let get = |path: &str| {
+        let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+        handle(Shared(viss.clone()), req)
+    };
+    let served = get(&path).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(served.headers()[CONTENT_TYPE], "image/jpeg");
+    let body = axum::body::to_bytes(served.into_body(), 100).await.unwrap();
+    assert_eq!(&body[..], [0xff, 0xd8, 0xff, 1]);
+    tx.send_modify(|s| s.now_playing.artwork = Some("AAAA".into()));
+    assert_eq!(get(&path).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn https_reads_sets_and_feeds_with_pin_and_token() {
     let dir = TempDir::new();
     let tls = tls::load(&dir.0.join("tls")).unwrap();
@@ -212,4 +232,25 @@ async fn https_reads_sets_and_feeds_with_pin_and_token() {
     .unwrap()
     .unwrap_err();
     assert!(refused.contains("403"), "{refused}");
+}
+
+#[test]
+fn the_issued_token_may_do_everything_until_it_is_deleted() {
+    let dir = TempDir::new();
+    let (mut viss, _inputs, state) = viss(&dir, json!({}));
+    viss.issued_only = true;
+    let jwt = dir.0.join("jwt");
+    let token = auth::issue(&jwt).unwrap();
+    assert_eq!(auth::issued(&jwt).as_deref(), Some(token.as_str()));
+    let set = |viss: &Viss| viss.set(Some(&token), &[(FAN.into(), json!("40"))]);
+    let feed = |viss: &Viss| viss.feed(Some(&token), br#"{"Vehicle.Speed":73}"#);
+    assert_eq!(set(&viss).unwrap_err().number, 401);
+    state.send_modify(|s| s.api_token = Some(token.clone()));
+    assert_eq!(set(&viss), Ok(()));
+    assert_eq!(feed(&viss), Ok(()));
+    auth::revoke(&jwt).unwrap();
+    assert_eq!(auth::issued(&jwt), None);
+    state.send_modify(|s| s.api_token = None);
+    assert_eq!(set(&viss).unwrap_err().number, 401);
+    assert_eq!(feed(&viss).unwrap_err().number, 401);
 }

@@ -103,6 +103,9 @@ pub enum Action {
         id: u32,
         accept: bool,
     },
+    AnswerRestart {
+        accept: bool,
+    },
     NextDevice,
     SelectClusterLayout {
         layout: String,
@@ -135,6 +138,16 @@ pub enum Action {
     RemoveMfi {
         file: MfiFile,
     },
+    ImportColorProfile {
+        screen: Screen,
+        path: String,
+    },
+    RemoveColorProfile {
+        screen: Screen,
+    },
+    CreateApiToken,
+    DeleteApiToken,
+    ResetService,
     ApplySettings,
     CheckUpdate,
     DownloadUpdate,
@@ -145,6 +158,7 @@ pub enum Action {
     },
     DabScan,
     DabStopScan,
+    DabRefreshLogos,
     WifiScan,
     WifiConnect {
         ssid: String,
@@ -152,6 +166,22 @@ pub enum Action {
     },
     WifiForget {
         ssid: String,
+    },
+    BtScan,
+    BtPair {
+        mac: String,
+    },
+    BtConnect {
+        mac: String,
+    },
+    BtDisconnect {
+        mac: String,
+    },
+    BtForget {
+        mac: String,
+    },
+    BtPin {
+        pin: String,
     },
     #[serde(rename_all = "camelCase")]
     DabPlay {

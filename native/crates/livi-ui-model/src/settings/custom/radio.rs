@@ -3,7 +3,8 @@
 // Additional terms: see NOTICE
 
 use livi_core_proto::message::Action;
-use livi_core_proto::state::{Dab, DabScan, Fm};
+use livi_core_proto::picture::Picture;
+use livi_core_proto::state::{Dab, DabScan, Fm, LogoLoad};
 use serde_json::Value;
 
 use super::{FAVORITE_TINT, info};
@@ -29,7 +30,7 @@ struct Band<'a> {
 }
 
 pub fn receiver(d: &Dab, t: &Strings) -> Vec<Row> {
-    band_receiver(
+    let mut out = band_receiver(
         &d.receiver,
         Band {
             scan: &d.scan,
@@ -38,11 +39,33 @@ pub fn receiver(d: &Dab, t: &Strings) -> Vec<Row> {
             scan_action: Action::DabScan,
         },
         t,
-    )
+    );
+    if !d.stations.is_empty() {
+        out.push(logos(d.logo_load, t));
+    }
+    out
 }
 
-pub fn fm_receiver(f: &Fm, t: &Strings) -> Vec<Row> {
-    band_receiver(
+fn logos(load: LogoLoad, t: &Strings) -> Row {
+    Row {
+        kind: RowKind::Button,
+        label: match load {
+            LogoLoad::Idle => t.t("settings.dabLogos", "Station logos"),
+            LogoLoad::Loading => t.t("settings.dabLogosLoading", "Loading station logos"),
+            LogoLoad::Offline => t.t("settings.dabLogosOffline", "Station logos: not reachable"),
+            LogoLoad::ScanNeeded => t.t("settings.dabLogosScan", "Station logos: scan first"),
+        },
+        icon: settings_icon("dabLogos"),
+        button: t.t("softwareUpdate.refresh", "Refresh"),
+        outlined: true,
+        action: Some(Action::DabRefreshLogos),
+        enabled: load != LogoLoad::Loading,
+        ..Row::default()
+    }
+}
+
+pub fn fm_receiver(f: &Fm, load: LogoLoad, t: &Strings) -> Vec<Row> {
+    let mut out = band_receiver(
         &f.receiver,
         Band {
             scan: &f.scan,
@@ -51,7 +74,11 @@ pub fn fm_receiver(f: &Fm, t: &Strings) -> Vec<Row> {
             scan_action: Action::FmScan,
         },
         t,
-    )
+    );
+    if !f.stations.is_empty() {
+        out.push(logos(load, t));
+    }
+    out
 }
 
 fn band_receiver(receiver: &Option<String>, band: Band, t: &Strings) -> Vec<Row> {
@@ -119,7 +146,7 @@ fn band_receiver(receiver: &Option<String>, band: Band, t: &Strings) -> Vec<Row>
 /// One station of an own list, with the actions its tools send.
 struct Item {
     label: String,
-    logo: Option<String>,
+    logo: Option<Picture>,
     favorite: bool,
     hidden: bool,
     star: Action,
@@ -187,7 +214,7 @@ pub fn fm_stations(f: &Fm, t: &Strings) -> Vec<Row> {
         };
         Item {
             label,
-            logo: None,
+            logo: st.logo.clone(),
             favorite: st.favorite,
             hidden: st.hidden,
             star: Action::FmFavorite {
@@ -314,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn logos_refresh_once_there_are_stations_and_not_while_loading() {
+        let page = |load: &str| {
+            let state = json!({ "dab": { "receiver": null, "active": false, "playing": false,
+                "signal": { "locked": false, "quality": 0 }, "gainsDb": [], "logoLoad": load, "stations": [
+                { "serviceId": 1, "label": "One", "shortLabel": "", "ensemble": "", "channel": "7D", "frequencyHz": 1 }
+            ] } });
+            rows(
+                CustomPage::DabReceiver,
+                &state,
+                &strings(),
+                &Facts::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(page("idle")[2].action, Some(Action::DabRefreshLogos));
+        assert!(page("idle")[2].enabled);
+        assert!(!page("loading")[2].enabled);
+    }
+
+    #[test]
     fn a_running_scan_shows_progress_and_stop() {
         let state = json!({ "dab": { "receiver": "RTL2838", "stations": [], "active": false,
             "playing": false, "signal": { "locked": false, "quality": 0 }, "gainsDb": [],
@@ -363,7 +410,7 @@ mod tests {
             "dab": { "receiver": "RTL2838", "stations": [], "active": false, "playing": false,
                 "signal": { "locked": false, "quality": 0 }, "gainsDb": [] },
             "fm": { "receiver": "RTL2838", "stations": [
-                { "khz": 98100, "name": "NDR 2", "favorite": true },
+                { "khz": 98100, "name": "NDR 2", "favorite": true, "logo": "AAAA" },
                 { "khz": 104000, "name": "" }
             ], "active": false, "playing": false,
                 "signal": { "quality": 0, "stereo": false, "rds": false },
@@ -378,6 +425,10 @@ mod tests {
         .unwrap();
         assert_eq!(r[1].label, "Scanning 99.2");
         assert!((r[2].level - 0.5).abs() < 1e-6);
+        assert_eq!(
+            r.last().and_then(|r| r.action.clone()),
+            Some(Action::DabRefreshLogos)
+        );
         let list = rows(
             CustomPage::FmStations,
             &state,
@@ -387,6 +438,8 @@ mod tests {
         .unwrap();
         assert_eq!(list[0].label, "NDR 2 · 98.1 MHz");
         assert_eq!(list[1].label, "104.0 MHz");
+        let logo = |row: &Row| row.badge.as_ref().unwrap().logo.is_some();
+        assert!(logo(&list[0]) && !logo(&list[1]));
         assert_eq!(
             list[0].tools[0].action,
             Action::FmFavorite {

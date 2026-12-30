@@ -57,7 +57,7 @@ pub use livi_core_proto::state::Protocol;
 use livi_core_proto::state::{Front, Screen, State};
 use serde_json::Value;
 use slint::platform::WindowEvent;
-use slint::{Color, ModelRc, Timer, TimerMode, VecModel, Weak};
+use slint::{Color, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 
 use crate::follow::{Follow, Update};
 use livi_ui_model::shell::{Look, Style, Tab, dpi_scale, ui_scale, whole_scale};
@@ -66,6 +66,7 @@ slint::include_modules!();
 
 type Kiosk = Box<dyn Fn(bool)>;
 type Pick = Box<dyn Fn()>;
+type Copier = Box<dyn Fn(&str)>;
 type MediaSink = Box<dyn Fn(bool, bool)>;
 type NowSink = Box<dyn Fn(&NowPlaying)>;
 type ProjectionSink = Box<dyn Fn(Option<Protocol>)>;
@@ -79,6 +80,7 @@ thread_local! {
     static PROJECTION_SINK: RefCell<Option<ProjectionSink>> = const { RefCell::new(None) };
     static PICK_STICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
     static PICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
+    static COPIER: RefCell<Option<Copier>> = const { RefCell::new(None) };
     static BASE_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
     static ZOOM: Cell<f32> = const { Cell::new(1.0) };
     static SCREEN_MM: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
@@ -96,6 +98,18 @@ pub(crate) fn pick_stick() {
     PICK_STICK.with_borrow(|p| {
         if let Some(pick) = p {
             pick();
+        }
+    });
+}
+
+pub fn set_copier(copy: impl Fn(&str) + 'static) {
+    COPIER.with_borrow_mut(|c| *c = Some(Box::new(copy)));
+}
+
+pub(crate) fn copy(text: &str) {
+    COPIER.with_borrow(|c| {
+        if let Some(copy) = c {
+            copy(text);
         }
     });
 }
@@ -174,9 +188,9 @@ fn rgb(c: Option<[u8; 3]>) -> Color {
 fn tab(t: Tab) -> TabData {
     let (page, name) = match t {
         Tab::Projection => (Page::Projection, "CropPortraitOutlined"),
-        Tab::Dashboard => (Page::Dashboard, "SpeedOutlined"),
         Tab::Media => (Page::Media, "PlayCircleOutlined"),
         Tab::Clock => (Page::Clock, "ScheduleOutlined"),
+        Tab::Dashboard => (Page::Dashboard, "SpeedOutlined"),
         Tab::Camera => (Page::Camera, "CameraOutlined"),
         Tab::Games => (Page::Games, "SportsEsportsOutlined"),
         Tab::MiniDsp => (Page::Minidsp, "GraphicEqOutlined"),
@@ -205,11 +219,13 @@ fn apply_look(ui: &AppWindow, look: Look) {
     ui.set_right_hand(look.right_hand);
     ui.set_stream_width(look.stream.0);
     ui.set_stream_height(look.stream.1);
+    let page = ui.get_page();
+    let shown_before = ui.get_tabs().row_count() == 0 || has_tab(ui, page);
     let tabs: Vec<TabData> = look.tabs.iter().copied().map(tab).collect();
-    if ui.get_page() != Page::Interaction && !tabs.iter().any(|t| t.page == ui.get_page()) {
-        choose(ui, tabs.first().map_or(Page::Settings, |t| t.page));
-    }
     ui.set_tabs(ModelRc::from(Rc::new(VecModel::from(tabs))));
+    if page != Page::Interaction && shown_before && !has_tab(ui, page) {
+        open_landing(ui);
+    }
     ui.set_projection_icon(tab(Tab::Projection).icon);
     secondary::theme(ui);
     apply_language(ui, &look.language);
@@ -287,8 +303,20 @@ fn render_settings(ui: &AppWindow) {
 }
 
 fn apply(ui: &AppWindow, update: Update) {
+    let media = matches!(
+        update,
+        Update::Media(_)
+            | Update::Radio(_)
+            | Update::Line(_)
+            | Update::Cd(_)
+            | Update::Files(_)
+            | Update::Sources(_)
+            | Update::Look(_)
+            | Update::Open(_)
+            | Update::Fonts(_)
+    );
     match update {
-        Update::Media(m) => CLIENT.with_borrow(|c| media_ui::apply_media(ui, c.as_ref(), *m)),
+        Update::Media(m) => media_ui::apply_media(ui, *m),
         Update::Games(g) => games_ui::apply(ui, g),
         Update::MiniDsp(v) => minidsp_ui::apply(ui, v),
         Update::Radio(r) => media_ui::apply_radio(ui, *r),
@@ -319,7 +347,7 @@ fn apply(ui: &AppWindow, update: Update) {
             (Front::Projection, Page::Projection) => {}
             (Front::Projection, _) => choose(ui, Page::Projection),
             (Front::Livi, Page::Projection) if ui.get_phone() != PhoneState::Streaming => {}
-            (_, Page::Projection) => choose(ui, Page::Media),
+            (_, Page::Projection) => open_landing(ui),
             _ => {}
         },
         Update::Phone(phone) => {
@@ -343,7 +371,17 @@ fn apply(ui: &AppWindow, update: Update) {
             });
         }
         Update::Settings => render_settings(ui),
-        Update::Spectrum(bands) => spectrum_ui::draw(ui, &bands),
+        Update::Spectrum(bands) => {
+            if ui.get_page() == Page::Media && ui.get_show_spectrum() {
+                spectrum_ui::draw(
+                    ui.window(),
+                    &ui.global::<SpectrumState>(),
+                    ui.global::<Theme>().get_highlight(),
+                    &bands,
+                );
+            }
+            secondary::spectrum(&bands);
+        }
         Update::Open(path) if interaction_ui::open() && ui.get_page() == Page::Interaction => {
             println!("[ui] {path} waits for the open question")
         }
@@ -356,7 +394,10 @@ fn apply(ui: &AppWindow, update: Update) {
         }),
         Update::Volume(level) => overlay_ui::volume(ui, level),
         Update::PhoneName(name) => overlay_ui::phone(ui, &name),
-        Update::Camera(found) => ui.set_camera_found(found),
+        Update::Camera(found) => {
+            ui.set_camera_found(found);
+            secondary::camera(found);
+        }
         Update::MainMask(mask) => ui.set_main_mask(dashboard_ui::mask_data(mask)),
         Update::ViewArea(area) => ui.set_view_area(view_area(area)),
         Update::Video(video) => video_ui::show(ui, video),
@@ -380,6 +421,18 @@ fn apply(ui: &AppWindow, update: Update) {
             }
         }
     }
+    if media {
+        secondary::media(ui);
+    }
+}
+
+pub(crate) fn want_spectrum(ui: &AppWindow) {
+    let on = ui.get_page() == Page::Media && ui.get_show_spectrum() || secondary::spectrum_shown();
+    CLIENT.with_borrow(|c| {
+        if let Some(c) = c {
+            c.spectrum(on);
+        }
+    });
 }
 
 pub(crate) fn view_area(area: livi_core_proto::config::ViewArea) -> ViewArea {
@@ -404,9 +457,9 @@ fn open_path(ui: &AppWindow, path: &str) {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let page = match parts.first().copied() {
         None | Some("projection") => Page::Projection,
-        Some("dashboard" | "telemetry") => Page::Dashboard,
         Some("media") => Page::Media,
         Some("clock") => Page::Clock,
+        Some("dashboard" | "telemetry") => Page::Dashboard,
         Some("camera") => Page::Camera,
         Some("games") => Page::Games,
         Some("minidsp") => Page::Minidsp,
@@ -424,6 +477,29 @@ fn open_path(ui: &AppWindow, path: &str) {
         CLIENT.with_borrow(|c| {
             if let Some(c) = c {
                 settings_ui::open_path(ui, c, &parts[1..].join("/"));
+            }
+        });
+    }
+}
+
+fn has_tab(ui: &AppWindow, page: Page) -> bool {
+    ui.get_tabs().iter().any(|t| t.page == page)
+}
+
+pub(crate) fn open_landing(ui: &AppWindow) {
+    let first = ui.get_tabs().iter().find(|t| t.page != Page::Projection);
+    open_tab(ui, first.map_or(Page::Settings, |t| t.page));
+}
+
+fn open_tab(ui: &AppWindow, page: Page) {
+    if page == Page::Media {
+        media_ui::chosen(ui);
+    }
+    choose(ui, page);
+    if page == Page::Settings {
+        CLIENT.with_borrow(|c| {
+            if let Some(c) = c {
+                settings_ui::reset_to_root(ui, c);
             }
         });
     }
@@ -460,7 +536,7 @@ fn reported(ui: &AppWindow, client: &Client, page: Page) {
     if let Some(path) = path {
         client.path(&path);
     }
-    client.spectrum(page == Page::Media && ui.get_show_spectrum());
+    want_spectrum(ui);
     media_ui::follow(ui);
     if page != Page::Settings {
         settings_ui::leave(ui, client);
@@ -585,16 +661,9 @@ fn wire(ui: &AppWindow, client: &Client) {
     let weak = ui.as_weak();
     ui.on_page_chosen({
         let weak = weak.clone();
-        let c = client.clone();
         move |page| {
             if let Some(ui) = weak.upgrade() {
-                if page == Page::Media {
-                    media_ui::chosen(&ui);
-                }
-                reported(&ui, &c, page);
-                if page == Page::Settings {
-                    settings_ui::reset_to_root(&ui, &c);
-                }
+                open_tab(&ui, page);
             }
         }
     });
@@ -605,8 +674,12 @@ fn wire(ui: &AppWindow, client: &Client) {
     media_ui::wire(ui, client);
     minidsp_ui::wire(ui, client);
     ui.on_spectrum_changed({
-        let c = client.clone();
-        move |on| c.spectrum(on)
+        let weak = weak.clone();
+        move |_| {
+            if let Some(ui) = weak.upgrade() {
+                want_spectrum(&ui);
+            }
+        }
     });
     ui.on_clock_style_picked({
         let c = client.clone();
@@ -680,6 +753,12 @@ pub(crate) fn now_playing(now: &NowPlaying) {
             s(now);
         }
     });
+}
+
+pub fn seek_step(steps: i32) {
+    if let Some(ui) = MAIN.with_borrow(|m| m.as_ref().and_then(Weak::upgrade)) {
+        media_ui::step(&ui, steps);
+    }
 }
 
 pub fn media(code: i32) {

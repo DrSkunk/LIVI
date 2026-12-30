@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::{Config, WifiBand};
+use crate::picture::Picture;
 use crate::theme::Cluster;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ pub struct State {
     pub devices: Vec<DeviceView>,
     pub cameras: Vec<CameraView>,
     pub mfi: Mfi,
+    #[serde(default)]
+    pub api_token: Option<String>,
     pub signals: Map<String, Value>,
     #[serde(default)]
     pub gnss: Value,
@@ -237,6 +240,10 @@ pub enum Interaction {
         mac: String,
         passkey: Option<u32>,
     },
+    Restart {
+        host: bool,
+        seconds: u32,
+    },
 }
 
 impl State {
@@ -255,6 +262,7 @@ impl State {
             "devices" => self.devices = read(value)?,
             "cameras" => self.cameras = read(value)?,
             "mfi" => self.mfi = read(value)?,
+            "apiToken" => self.api_token = read(value)?,
             "signals" => self.signals = read(value)?,
             "gnss" => self.gnss = read(value)?,
             "update" => self.update = read(value)?,
@@ -311,12 +319,24 @@ pub struct Dab {
     pub signal: DabSignal,
     pub error: Option<String>,
     pub gains_db: Vec<f64>,
-    pub slide: Option<String>,
+    pub slide: Option<Picture>,
+    #[serde(default)]
+    pub logo_load: LogoLoad,
     /// Last, so comparing two states stops at a changed small field before the logos.
     pub stations: Vec<DabStation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogoLoad {
+    #[default]
+    Idle,
+    Loading,
+    Offline,
+    ScanNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DabStation {
     pub service_id: u32,
@@ -330,7 +350,9 @@ pub struct DabStation {
     #[serde(default)]
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logo: Option<String>,
+    pub radio_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<Picture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -360,7 +382,7 @@ pub struct Cd {
     pub shuffle: bool,
     pub repeat: Repeat,
     #[serde(skip)]
-    pub artwork: Option<String>,
+    pub artwork: Option<Picture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -447,13 +469,23 @@ pub struct Fm {
     pub playing: bool,
     pub name: Option<String>,
     pub text: Option<String>,
+    #[serde(default)]
+    pub pi: Option<u16>,
     pub signal: FmSignal,
     pub error: Option<String>,
     /// Last, so comparing two states stops at a changed small field before the logos.
     pub stations: Vec<FmStation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Fm {
+    pub fn logo(&self, khz: u32) -> Option<&Picture> {
+        let listed = self.stations.iter().find(|st| st.khz == khz)?;
+        let heard = self.pi.is_none() || self.pi == listed.pi;
+        listed.logo.as_ref().filter(|_| heard)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FmStation {
     pub khz: u32,
@@ -464,6 +496,10 @@ pub struct FmStation {
     pub favorite: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecc: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<Picture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -692,6 +728,10 @@ pub struct System {
     pub wifi_countries: Vec<String>,
     pub displays: Vec<Display>,
     pub displays_settable: bool,
+    #[serde(default)]
+    pub color_profiles: bool,
+    #[serde(default)]
+    pub color_profile_error: PerScreen<Option<String>>,
     pub mfi_on_board: bool,
     pub audio_sinks: Vec<AudioDevice>,
     pub audio_sources: Vec<AudioDevice>,
@@ -715,11 +755,19 @@ pub struct System {
     #[serde(default)]
     pub wifi_client: WifiClient,
     #[serde(default)]
+    pub bluetooth: Bluetooth,
+    #[serde(default)]
     pub ap_peers: Vec<WifiPeer>,
     #[serde(default)]
     pub interfaces: Vec<NetInterface>,
     #[serde(default)]
     pub ap_ssid: Option<String>,
+    #[serde(default)]
+    pub clock_confirmed: bool,
+    #[serde(default)]
+    pub service_days: Option<u32>,
+    #[serde(default)]
+    pub service_odometer_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -746,6 +794,28 @@ pub struct WifiClient {
     pub failed: Option<String>,
     pub networks: Vec<WifiNetwork>,
     pub link: Option<ClientLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Bluetooth {
+    pub scanning: bool,
+    pub busy: Option<String>,
+    pub pin: Option<String>,
+    pub code: Option<String>,
+    pub failed: Option<String>,
+    pub error: Option<String>,
+    pub devices: Vec<BtDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BtDevice {
+    pub mac: String,
+    pub name: String,
+    pub paired: bool,
+    pub connected: bool,
+    pub class: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -942,7 +1012,7 @@ pub struct NowPlaying {
     pub duration_ms: Option<f64>,
     pub elapsed_ms: Option<f64>,
     pub playing: Option<bool>,
-    pub artwork: Option<String>,
+    pub artwork: Option<Picture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player: Option<Player>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1044,6 +1114,10 @@ pub enum Screen {
     Aux,
 }
 
+impl Screen {
+    pub const ALL: [Screen; 3] = [Screen::Main, Screen::Cluster, Screen::Aux];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Front {
@@ -1073,6 +1147,16 @@ pub struct PerScreen<T> {
     pub main: T,
     pub cluster: T,
     pub aux: T,
+}
+
+impl<T: Clone> PerScreen<T> {
+    pub fn all(value: T) -> Self {
+        Self {
+            main: value.clone(),
+            cluster: value.clone(),
+            aux: value,
+        }
+    }
 }
 
 impl<T> PerScreen<T> {

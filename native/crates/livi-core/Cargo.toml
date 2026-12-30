@@ -9,13 +9,14 @@ name = "livi-core"
 path = "src/main.rs"
 
 [features]
-default = ["url-video", "sdr", "mutter", "net", "video-files", "kuksa"]
+default = ["url-video", "sdr", "mutter", "net", "video-files", "kuksa", "icc"]
 url-video = ["livi-cp/url-video"]
 video-files = []
 sdr = ["dep:livi-dab", "dep:livi-fm", "dep:livi-raon", "dep:livi-rtlsdr"]
 mutter = []
+icc = ["dep:lcms2"]
 kuksa = ["dep:livi-kuksa"]
-net = ["dep:skrifa"]
+net = ["dep:imagesize", "dep:livi-mdns", "dep:livi-web", "dep:roxmltree", "dep:skrifa"]
 uart-module = []
 ab5301 = ["uart-module"]
 
@@ -31,6 +32,7 @@ livi-net.workspace = true
 livi-netstack.workspace = true
 livi-link-host.workspace = true
 livi-output-proto.workspace = true
+livi-mdns = { workspace = true, optional = true }
 livi-media.workspace = true
 livi-dab = { workspace = true, optional = true }
 livi-fm = { workspace = true, optional = true }
@@ -50,6 +52,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 sha2.workspace = true
+imagesize = { version = "0.15", optional = true, default-features = false, features = ["jpeg", "png"] }
+roxmltree = { version = "0.21.3", optional = true }
 skrifa = { version = "0.44.0", default-features = false, features = ["std"], optional = true }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls.workspace = true
@@ -70,6 +74,13 @@ zbus = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 livi-aaudio.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+futures-util.workspace = true
+livi-web = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lcms2 = { version = "6.3.0", features = ["static"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"

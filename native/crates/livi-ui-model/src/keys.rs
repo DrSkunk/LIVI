@@ -63,6 +63,7 @@ pub enum Outcome {
     EnterMain,
     ToNav,
     MainStep(i32),
+    RowStep(i32),
     Activate,
     StartEditing,
     StopEditing,
@@ -187,7 +188,7 @@ pub fn decide(code: &str, ctx: Context, config: &Value) -> Outcome {
     if let Some(name) = &mapped {
         let navigation = NAVIGATION.contains(&name.as_str());
         if !text_entry && !number_entry && (in_projection || !navigation) {
-            if name == "voiceAssistant" && ctx.repeat {
+            if ctx.repeat && ONCE.contains(&name.as_str()) {
                 return Outcome::Ignore;
             }
             if name == "home" && !ctx.projection {
@@ -304,6 +305,7 @@ pub fn decide(code: &str, ctx: Context, config: &Value) -> Outcome {
                     Outcome::ToNav
                 }
             }
+            _ if up || down => Outcome::RowStep(delta),
             _ => Outcome::MainStep(delta),
         };
     }
@@ -318,6 +320,18 @@ pub enum MirrorKey {
     Pass,
 }
 
+pub fn steers(code: &str, config: &Value) -> bool {
+    match bound_to(config, code) {
+        Some(name) => name != "back" && NAVIGATION.contains(&name.as_str()),
+        None => matches!(
+            code,
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Enter" | "NumpadEnter"
+        ),
+    }
+}
+
+const ONCE: [&str; 3] = ["voiceAssistant", "navigateHome", "navigateDestination"];
+
 const MEDIA_BINDINGS: [&str; 5] = ["playPause", "play", "pause", "next", "prev"];
 
 pub fn mirror_key(code: &str, config: &Value, shown: bool) -> MirrorKey {
@@ -326,12 +340,7 @@ pub fn mirror_key(code: &str, config: &Value, shown: bool) -> MirrorKey {
     if media || code == or(b("cycleSession"), "KeyS") {
         return MirrorKey::Pass;
     }
-    let bound = |name: &str| !b(name).is_empty() && code == b(name);
-    let leave = always_back(code)
-        || code == "Enter"
-        || code == "NumpadEnter"
-        || bound("back")
-        || bound("selectDown");
+    let leave = always_back(code) || (!b("back").is_empty() && code == b("back"));
     if shown && leave {
         MirrorKey::Leave
     } else {
@@ -390,6 +399,19 @@ mod tests {
     }
 
     #[test]
+    fn arrows_knob_and_enter_steer_unless_bound_to_something_else() {
+        let config = json!({ "bindings": {
+            "knobLeft": "KeyQ", "back": "Backspace", "playPause": "KeyP", "next": "ArrowRight"
+        } });
+        for code in ["ArrowLeft", "ArrowUp", "Enter", "NumpadEnter", "KeyQ"] {
+            assert!(steers(code, &config), "{code}");
+        }
+        for code in ["ArrowRight", "Backspace", "KeyP", "KeyX"] {
+            assert!(!steers(code, &config), "{code}");
+        }
+    }
+
+    #[test]
     fn media_keys_reach_the_phone_while_mirroring() {
         assert_eq!(mirror_key("KeyP", &config(), false), MirrorKey::Pass);
         assert_eq!(mirror_key("KeyP", &config(), true), MirrorKey::Pass);
@@ -418,7 +440,7 @@ mod tests {
     #[test]
     fn arrows_go_to_the_phone_only_on_the_projection() {
         let mut c = ctx(Zone::Main);
-        assert_eq!(decide("ArrowDown", c, &config()), Outcome::MainStep(1));
+        assert_eq!(decide("ArrowDown", c, &config()), Outcome::RowStep(1));
         c.projection = true;
         c.streaming = true;
         assert_eq!(
@@ -514,7 +536,7 @@ mod tests {
     fn wheels_turn_only_while_editing() {
         let mut c = ctx(Zone::Main);
         c.focused = Focused::Wheel;
-        assert_eq!(decide("ArrowDown", c, &config()), Outcome::MainStep(1));
+        assert_eq!(decide("ArrowDown", c, &config()), Outcome::RowStep(1));
         assert_eq!(decide("Enter", c, &config()), Outcome::StartEditing);
         c.editing = true;
         assert_eq!(decide("ArrowUp", c, &config()), Outcome::Adjust(1));

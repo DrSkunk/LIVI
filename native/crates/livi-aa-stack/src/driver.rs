@@ -46,6 +46,7 @@ pub enum SessionCmd {
         ramp_ms: u32,
     },
     Sensor(Sensor),
+    Navigate(String),
     Close,
     PowerDown,
 }
@@ -283,7 +284,7 @@ impl<M: AaMedia> Phone<M> {
                 width,
                 height,
             } => {
-                self.media.video_started(cluster, width, height);
+                self.media.video_started(self.id, cluster, width, height);
                 if !cluster {
                     self.main_started = true;
                     if let Some(codec) = self.held_cluster.take() {
@@ -370,6 +371,7 @@ impl<M: AaMedia> Phone<M> {
                 Vec::new()
             }
             SessionCmd::Sensor(s) => self.session.send_sensor(&s),
+            SessionCmd::Navigate(uri) => self.session.send_navigate(&uri),
             SessionCmd::Close => {
                 self.begin_close(BYEBYE_USER_SELECTION);
                 Vec::new()

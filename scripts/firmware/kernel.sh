@@ -1,8 +1,10 @@
 # Sourced by arm/common.sh and riscv/common.sh: the pinned kernel.org tree and the helpers every board's
 # kernel build uses. Needs BOARD, TOP and COMMON.
-KVER=7.3.8
+KVER=7.4
+#KRC_SHA=cd2dcf0b09e287d82d400897db820882f87e7a3b4824d8ea58513e0d41a0f0e4
 KMAJOR=${KVER%%.*}
 KURL="https://cdn.kernel.org/pub/linux/kernel/v${KMAJOR}.x/linux-${KVER}.tar.xz"
+MIRROR=https://sources.buildroot.net
 KDIR=$TOP/linux-$KVER
 OUT=$TOP/out
 USERSPACE=${USERSPACE:-$TOP/userspace/out}
@@ -18,10 +20,31 @@ krelease() { cat "$KDIR/include/config/kernel.release"; }
 # A dead server fails after the connect timeout instead of the system's two minutes per try.
 download() { curl -fsSL --connect-timeout 15 --retry 5 --retry-all-errors --retry-delay 5 "$@"; }
 
+fetch() {
+  local url=$1 out=$2 sha=$3 file=${2##*/} mirror from
+  mirror=$MIRROR/${file%-*}/$file
+  echo "$sha  $out" | sha256sum -c --status 2>/dev/null && return 0
+  for from in "$url" "$mirror" "$url" "$mirror" "$url" "$mirror"; do
+    log "fetch $from"
+    if download --retry 0 "$from" -o "$out" && echo "$sha  $out" | sha256sum -c --status; then
+      return 0
+    fi
+    sleep 5
+  done
+  rm -f "$out"
+  log "no source has $file with its hash"
+  exit 3
+}
+
 # Vanilla kernel.org tarball, checked against kernel.org's own published
 # sha256sums rather than a hash we would have to keep in sync by hand.
 fetch_kernel() {
   [[ -d $KDIR ]] && return 0
+  if [[ $KVER == *-rc* ]]; then
+    fetch "https://git.kernel.org/torvalds/t/linux-$KVER.tar.gz" "$TOP/linux-$KVER.tar.gz" "$KRC_SHA"
+    tar -xzf "$TOP/linux-$KVER.tar.gz" -C "$TOP"
+    return 0
+  fi
   local expected
   expected=$(awk -v f="linux-$KVER.tar.xz" '$2 == f {print $1}' "$TOP/sha256sums.asc" 2>/dev/null || true)
   if [[ -z $expected ]] || ! echo "$expected  $TOP/linux-$KVER.tar.xz" | sha256sum -c --status 2>/dev/null; then

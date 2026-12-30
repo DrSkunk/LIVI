@@ -18,18 +18,6 @@ const MAX_MM: f64 = 2000.0;
 const WIFI_PASSWORD_MIN: usize = 8;
 const WIFI_PASSWORD_MAX: usize = 63;
 
-const PAGES: [(&str, &str, &str); 9] = [
-    ("/", "Home", "settings.startPageHome"),
-    ("/dashboard", "Dashboard", "settings.startPageDashboard"),
-    ("/media", "Media", "settings.startPageMedia"),
-    ("/clock", "Clock", "settings.startPageClock"),
-    ("/camera", "Camera", "settings.startPageCamera"),
-    ("/games", "Games", "settings.startPageGames"),
-    ("/minidsp", "MiniDSP", "settings.startPageMinidsp"),
-    ("/settings", "Settings", "settings.startPageSettings"),
-    ("last", "Last used", "settings.startPageLast"),
-];
-
 fn panel_default_option() -> Choice {
     choice(
         Label::new("settings.displayModeDefault", "Panel default"),
@@ -65,6 +53,33 @@ fn touch_page(screen: Screen) -> Node {
     )
     .icon("touch")
     .hidden(Condition::DisplaysNotSettable)
+}
+
+fn color_pages(screen: Screen) -> Vec<Node> {
+    let page = |segment, label, icon, page| {
+        Node::route(segment, label, vec![Node::custom(label, segment, page)]).icon(icon)
+    };
+    vec![
+        page(
+            "contrastGamma",
+            Label::plain("Contrast / Gamma"),
+            "contrastGamma",
+            CustomPage::ContrastGammaCalibration(screen),
+        ),
+        page(
+            "color",
+            Label::plain("Color"),
+            "displayColor",
+            CustomPage::ColorCalibration(screen),
+        ),
+        page(
+            "colorProfile",
+            Label::new("settings.colorProfile", "Color Profile"),
+            "colorProfile",
+            CustomPage::ColorProfile(screen),
+        )
+        .hidden(Condition::NoColorProfiles),
+    ]
 }
 
 fn display_rows(screen: Screen) -> Vec<Node> {
@@ -278,6 +293,48 @@ fn wifi_client() -> Node {
     .hidden(Condition::NotLinux)
 }
 
+fn bluetooth() -> Node {
+    Node::route(
+        "bluetooth",
+        Label::new("settings.bluetooth", "Bluetooth"),
+        vec![
+            Node::select(
+                Label::new("settings.btAdapter", "Bluetooth Interface"),
+                "btAdapter",
+                vec![],
+            )
+            .icon("btInterface")
+            .display_value()
+            .options_from(OptionSource::BtAdapters)
+            .on_pick(OnPick::SwitchDongleOn(Radio::Bt))
+            .page(Label::new("settings.btAdapter", "Bluetooth Interface")),
+            Node::checkbox(
+                Label::new("settings.pairingEnabled", "Allow Pairing"),
+                "pairingEnabled",
+            )
+            .icon("btInterface"),
+            Node::route(
+                "devices",
+                Label::new("settings.devices", "Devices"),
+                vec![
+                    Node::custom(
+                        Label::new("settings.devices", "Devices"),
+                        "bluetoothDevices",
+                        CustomPage::BtDevices,
+                    ),
+                    Node::text(Label::new("settings.btPin", "PIN"), custom::bluetooth::PIN)
+                        .length(Some(1), Some(custom::bluetooth::PIN_MAX))
+                        .hidden(Condition::Never)
+                        .page(Label::new("settings.btPin", "PIN")),
+                ],
+            )
+            .icon("devices")
+            .hidden(Condition::NoHostBluetooth),
+        ],
+    )
+    .icon("btInterface")
+}
+
 fn connections() -> Node {
     Node::route(
         "connections",
@@ -422,24 +479,10 @@ fn connections() -> Node {
                     .at_path(custom::wifi::ETHERNET_LINK)
                     .display_value()
                     .hidden(Condition::NotLinux),
+                    bluetooth(),
                 ],
             )
             .icon("network"),
-            Node::select(
-                Label::new("settings.btAdapter", "Bluetooth Interface"),
-                "btAdapter",
-                vec![],
-            )
-            .icon("btInterface")
-            .display_value()
-            .options_from(OptionSource::BtAdapters)
-            .on_pick(OnPick::SwitchDongleOn(Radio::Bt))
-            .page(Label::new("settings.btAdapter", "Bluetooth Interface")),
-            Node::checkbox(
-                Label::new("settings.pairingEnabled", "Allow Pairing"),
-                "pairingEnabled",
-            )
-            .icon("btInterface"),
             Node::checkbox(
                 Label::new("settings.wirelessAaEnabled", "Wireless Android Auto"),
                 "wirelessAaEnabled",
@@ -460,6 +503,17 @@ fn connections() -> Node {
                 "autoConn",
             )
             .icon("autoConnect"),
+            Node::route(
+                "api",
+                Label::new("settings.api", "API"),
+                vec![Node::custom(
+                    Label::new("settings.apiToken", "Token"),
+                    "apiToken",
+                    CustomPage::ApiToken,
+                )],
+            )
+            .icon("api")
+            .hidden(Condition::HasShell),
         ],
     )
     .icon("connections")
@@ -501,6 +555,7 @@ fn screen_settings() -> Node {
                         fullscreen("kiosk.main"),
                         touch_page(Screen::Main),
                     ],
+                    color_pages(Screen::Main),
                 ]
                 .concat(),
             )
@@ -543,6 +598,7 @@ fn screen_settings() -> Node {
                         fullscreen("kiosk.cluster"),
                         touch_page(Screen::Cluster),
                     ],
+                    color_pages(Screen::Cluster),
                 ]
                 .concat(),
             )
@@ -585,6 +641,7 @@ fn screen_settings() -> Node {
                         fullscreen("kiosk.aux"),
                         touch_page(Screen::Aux),
                     ],
+                    color_pages(Screen::Aux),
                 ]
                 .concat(),
             )
@@ -746,6 +803,16 @@ fn tab_settings() -> Node {
             )
             .icon("tabSettings"),
             Node::route(
+                "media",
+                Label::new("settings.media", "Media"),
+                [
+                    vec![media_sources()],
+                    screens("media.main", "media.cluster", "media.aux"),
+                ]
+                .concat(),
+            )
+            .icon("media"),
+            Node::route(
                 "dashboard",
                 Label::new("settings.dashboard", "Dashboard"),
                 [
@@ -766,16 +833,6 @@ fn tab_settings() -> Node {
                 .concat(),
             )
             .icon("dashboards"),
-            Node::route(
-                "media",
-                Label::new("settings.media", "Media"),
-                [
-                    vec![media_sources()],
-                    screens("media.main", "media.cluster", "media.aux"),
-                ]
-                .concat(),
-            )
-            .icon("media"),
             Node::route(
                 "camera",
                 Label::new("settings.reverseCamera", "Reverse Camera"),
@@ -836,6 +893,12 @@ fn key_bindings() -> Node {
             binding("settings.knobUp", "Knob Up", "knobUp"),
             binding("settings.knobDown", "Knob Down", "knobDown"),
             binding("settings.home", "Home", "home"),
+            binding("settings.navigateHome", "Navigate Home", "navigateHome"),
+            binding(
+                "settings.navigateDestination",
+                "Navigate to Destination",
+                "navigateDestination",
+            ),
             binding("settings.cycleSession", "Cycle Session", "cycleSession"),
             binding("settings.clusterLayout", "Cluster Layout", "clusterLayout"),
             binding("settings.clusterView", "Cluster View", "clusterContent"),
@@ -1030,13 +1093,12 @@ pub fn schema() -> Node {
             Node::select(
                 Label::new("settings.startPage", "Start Page"),
                 "startPage",
-                PAGES
-                    .iter()
-                    .map(|&(path, label, key)| {
-                        choice(Label::new(key, label), OptionValue::Text(path))
-                    })
-                    .collect(),
+                vec![choice(
+                    Label::new("settings.startPageLast", "Last used"),
+                    OptionValue::Text("last"),
+                )],
             )
+            .options_from(OptionSource::StartPages)
             .icon("startPage")
             .display_value()
             .page(Label::new("settings.startPage", "Start Page")),

@@ -3,7 +3,10 @@
 // Additional terms: see NOTICE
 
 mod bootstrap;
+mod usb;
+mod v821b;
 mod wire;
+mod x1600;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -64,6 +67,7 @@ fn run_dongle(args: &[String]) -> Result<bool, String> {
         (Some("arm"), Some("imx6ul")) => run_imx6ul(rest),
         (Some("arm"), Some("ax520")) => run_ax520(rest),
         (Some("riscv"), Some("v821b")) => run_v821b(rest),
+        (Some("mips"), Some("x1600")) => run_x1600(rest),
         (Some("backup"), _) => {
             let dir = args.get(1).map(PathBuf::from).unwrap_or_else(backup_dir);
             raw_backup_cmd(&dir).map(|_| true)
@@ -130,6 +134,82 @@ fn run_imx6ul(args: &[String]) -> Result<bool, String> {
             }
             _ => Err("usage: kernel <zImage> [--write]".to_string()),
         },
+        "own-uboot" => match &args[1..] {
+            [bin, rest @ ..] if rest.iter().all(|a| a == "--write") => {
+                let data = std::fs::read(bin).map_err(|e| format!("{bin}: {e}"))?;
+                if !sh.reachable() && link::status(&sh.host()).is_some() {
+                    println!("== switching the LIVI Link shell on");
+                    sh.livi_shell_on()?;
+                }
+                let plan = boot::prepare_chainload(&sh, &data, &report)?;
+                println!(
+                    "== our U-Boot {} bytes -> flash 0x40000 ({} after padding)",
+                    data.len(),
+                    plan.bin.len()
+                );
+                println!(
+                    "== chainload env -> 0x20000, clear 0x30000; vendor U-Boot jumps to 0x87800000"
+                );
+                if rest.is_empty() {
+                    println!("== dry run, add --write to write and reboot");
+                    return Ok(true);
+                }
+                boot::install_chainload(&sh, &plan, &report).map(|()| true)
+            }
+            _ => Err("usage: own-uboot <u-boot.bin> [--write]".to_string()),
+        },
+        "own-boot" => match &args[1..] {
+            [bin, rest @ ..] => {
+                let write = rest.iter().any(|a| a == "--write");
+                let extras: Vec<&String> =
+                    rest.iter().filter(|a| a.as_str() != "--write").collect();
+                if extras.iter().any(|a| a.starts_with("--")) || extras.len() > 1 {
+                    return Err("usage: own-boot <u-boot.bin> [lfwb] [--write]".to_string());
+                }
+                let uboot_bin = std::fs::read(bin).map_err(|e| format!("{bin}: {e}"))?;
+                if !sh.reachable() && link::status(&sh.host()).is_some() {
+                    println!("== switching the LIVI Link shell on");
+                    sh.livi_shell_on()?;
+                }
+                let bundle_bytes = match extras.first() {
+                    Some(p) => std::fs::read(p.as_str()).map_err(|e| format!("{p}: {e}"))?,
+                    None => imx6ul_bundle(&sh)?.to_vec(),
+                };
+                let bundle = boot::read_bundle(&bundle_bytes)?;
+                let (Some(kernel), Some(rootfs)) = (&bundle.kernel, &bundle.rootfs) else {
+                    return Err(
+                        "the bundle has to carry both the kernel and the rootfs".to_string()
+                    );
+                };
+                let plan = boot::prepare_own_boot(&sh, &uboot_bin, kernel, rootfs, &report)?;
+                println!(
+                    "== our U-Boot {} B -> ubootmod (0x40000), kernel {} B -> boot (0xc0000), rootfs {} B -> rootfs (0x400000)",
+                    uboot_bin.len(),
+                    kernel.len(),
+                    rootfs.len()
+                );
+                println!(
+                    "== chainload env -> vendor uboot 0x20000, clear env; vendor U-Boot jumps to 0x87800000, our U-Boot boots the kernel from 0xc0000"
+                );
+                if !write {
+                    println!("== dry run, add --write to write and reboot");
+                    return Ok(true);
+                }
+                boot::install_own_boot(&sh, &plan, &backup_dir(), &report).map(|()| true)
+            }
+            _ => Err("usage: own-boot <u-boot.bin> [lfwb] [--write]".to_string()),
+        },
+        "convert" => imx6ul_convert(&sh).map(|()| true),
+        "restore-set" => match args.get(1) {
+            Some(d) => {
+                if !sh.reachable() && link::status(&sh.host()).is_some() {
+                    println!("== switching the LIVI Link shell on");
+                    sh.livi_shell_on()?;
+                }
+                boot::restore_set(&sh, Path::new(d), &report).map(|()| true)
+            }
+            None => Err("usage: restore-set <backup dir>".to_string()),
+        },
         "flash" => match &args[1..] {
             [lfwb, rest @ ..] if rest.iter().all(|a| a == "--write") => {
                 let data = std::fs::read(lfwb).map_err(|e| format!("{lfwb}: {e}"))?;
@@ -146,12 +226,15 @@ fn run_imx6ul(args: &[String]) -> Result<bool, String> {
                     );
                     println!("== the dongle runs: {:?}", imx6ul::running(&sh)?);
                     if let Some(kernel) = &bundle.kernel {
-                        boot::prepare(&sh, kernel, &backup_dir(), &report)?;
+                        boot::check_fit(kernel)?;
                     }
+                    boot::check_uboot(&sh, &report)?;
                     println!("== dry run, add --write to install");
                     return Ok(true);
                 }
-                imx6ul::install(&sh, &data, &backup_dir(), &report).map(|()| true)
+                let (transition, uboot) = imx6ul_own_boot()?;
+                imx6ul::install(&sh, transition, uboot, &data, &backup_dir(), &report)
+                    .map(|()| true)
             }
             _ => Err("usage: flash <lfwb> [--write]".to_string()),
         },
@@ -226,10 +309,60 @@ fn run_v821b(args: &[String]) -> Result<bool, String> {
             Some(path) => v821b_flash(&PathBuf::from(path)),
             None => Err("usage: dongle riscv v821b flash <path.lfwb>".to_string()),
         },
+        Some("ramboot") => v821b_recovery(args.get(1).map(PathBuf::from).as_ref()),
+        Some("usbflash") => v821b_usbflash(args.get(1).map(PathBuf::from).as_ref()),
         Some("provision") => match args.get(1) {
             Some(path) => v821b_provision(Some(&PathBuf::from(path))),
             None => v821b_provision(None),
         },
+        _ => Err(usage().to_string()),
+    }
+    .map(|_| true)
+}
+
+fn run_x1600(args: &[String]) -> Result<bool, String> {
+    let report = |line: &str| println!("== {line}");
+    match args.first().map(String::as_str) {
+        Some("info") => {
+            let rom = x1600::BootRom::open()?;
+            println!("{}", rom.cpu_info()?);
+            Ok(())
+        }
+        Some("usbboot") => {
+            x1600::enter_usb_boot()?;
+            let rom = x1600::BootRom::wait_present(Duration::from_secs(15))?;
+            println!("BootROM up: {}", rom.cpu_info()?);
+            Ok(())
+        }
+        Some("ramboot") => match (args.get(1), args.get(2), args.get(3)) {
+            (Some(tpl), Some(kernel), Some(proper)) => x1600::ram_boot_recovery(
+                &x1600::read_tpl(Path::new(tpl))?,
+                &x1600::read_fit(Path::new(kernel))?,
+                &x1600::read_proper(Path::new(proper))?,
+                &report,
+            ),
+            _ => Err("usage: dongle mips x1600 ramboot <tpl> <kernel.fit> <uboot-proper>".into()),
+        },
+        Some("write") => match (args.get(1).and_then(|n| n.parse::<u8>().ok()), args.get(2)) {
+            (Some(mtd), Some(p)) => {
+                let data = std::fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
+                x1600::write_partition(mtd, &data, &report)
+            }
+            _ => Err("usage: dongle mips x1600 write <mtd index> <image>".into()),
+        },
+        Some("flash") => {
+            let file;
+            let bundle = match args.get(1) {
+                Some(p) => {
+                    file = std::fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
+                    file.as_slice()
+                }
+                None => link::bundle(livi_link_provision::dongle::mips::x1600::TARGET).ok_or(
+                    "no x1600_aic8800d80 firmware baked in, this is a local build without CI assets",
+                )?,
+            };
+            x1600::provision(bundle, &report)
+        }
         _ => Err(usage().to_string()),
     }
     .map(|_| true)
@@ -240,10 +373,13 @@ const VERSION: &str = match option_env!("LIVI_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+const BUILD: Option<&str> = option_env!("LIVI_BUILD");
+
 enum Found {
     StockCpc,
     Net(livi_link_provision::detect::Detected),
     LinkOnUsb(bootstrap::LinkOnUsb),
+    Fel(Result<(), String>),
     Nothing,
 }
 
@@ -261,6 +397,10 @@ fn wait_for_dongle() -> Found {
             while !stop.load(Ordering::Relaxed) {
                 if bootstrap::stock_dongle_once() {
                     let _ = tx.send(Found::StockCpc);
+                    return;
+                }
+                if v821b::Fel::present() {
+                    let _ = tx.send(Found::Fel(v821b::Fel::open().map(drop)));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -298,7 +438,12 @@ fn menu() -> std::process::ExitCode {
     use livi_link_provision::detect::Detected;
     loop {
         println!("\nsearching for a dongle (USB and network)…");
+        let mut fel = None;
         let (stock_usb, link_usb, detected) = match wait_for_dongle() {
+            Found::Fel(state) => {
+                fel = Some(state);
+                (false, None, Detected::Nothing)
+            }
             Found::StockCpc => (true, None, Detected::Nothing),
             Found::Net(d) => (false, None, d),
             Found::LinkOnUsb(usb) => (false, Some(usb), Detected::Nothing),
@@ -306,8 +451,16 @@ fn menu() -> std::process::ExitCode {
         };
         let wifi_only = link_usb == Some(bootstrap::LinkOnUsb::NoNcm);
         let link_ncm = link_usb == Some(bootstrap::LinkOnUsb::Ncm);
-        println!("\nLIVI Link provisioning tool v{VERSION}");
-        if stock_usb {
+        match BUILD {
+            Some(build) => println!("\nLIVI Link provisioning tool v{VERSION} ({build})"),
+            None => println!("\nLIVI Link provisioning tool v{VERSION}"),
+        }
+        if let Some(state) = &fel {
+            match state {
+                Ok(()) => println!("Detected: V821B dongle in USB boot (FEL)"),
+                Err(e) => println!("Detected: a dongle in USB boot, but it does not open: {e}"),
+            }
+        } else if stock_usb {
             println!("Detected: i.MX6UL dongle in stock firmware, on USB (no shell yet)");
         } else {
             match link_usb {
@@ -335,9 +488,11 @@ fn menu() -> std::process::ExitCode {
                 ),
             },
             Detected::LiviLink { target, .. } => {
-                println!("  1  update LIVI Link");
                 if target.starts_with("imx6ul_") {
+                    println!("  1  convert LIVI Link to own-boot");
                     println!("  2  back to the vendor firmware (from backup)");
+                } else {
+                    println!("  1  update LIVI Link");
                 }
             }
             Detected::Imx6ul { .. } => {
@@ -345,6 +500,9 @@ fn menu() -> std::process::ExitCode {
                 println!("  2  back to the vendor firmware (from backup)");
             }
             Detected::Rescue { .. } => println!("  1  write LIVI Link again"),
+            Detected::Nothing if matches!(fel, Some(Ok(()))) => {
+                println!("  1  write LIVI Link over USB boot (backup vendor firmware first)");
+            }
             Detected::Nothing if stock_usb => {
                 println!("  1  bootstrap + install LIVI Link (over USB)");
             }
@@ -371,6 +529,10 @@ fn menu() -> std::process::ExitCode {
                 Err(e) => Err(e),
             },
             ("1", Detected::Imx6ul { .. }) => match imx6ul_provision(None) {
+                Ok(()) => return std::process::ExitCode::SUCCESS,
+                Err(e) => Err(e),
+            },
+            ("1", Detected::Nothing) if matches!(fel, Some(Ok(()))) => match v821b_usbflash(None) {
                 Ok(()) => return std::process::ExitCode::SUCCESS,
                 Err(e) => Err(e),
             },
@@ -438,7 +600,8 @@ fn imx6ul_provision(lfwb: Option<&Path>) -> Result<(), String> {
         Some(bundle) => bundle,
         None => imx6ul_bundle(&sh)?.to_vec(),
     };
-    imx6ul::install(&sh, &bundle, &backup_dir(), &report)?;
+    let (transition, uboot) = imx6ul_own_boot()?;
+    imx6ul::install(&sh, transition, uboot, &bundle, &backup_dir(), &report)?;
     let now = wait_for_livi_link(&host)?;
     println!(
         "\n== done, the dongle runs LIVI Link {} ({}) and is safe to unplug",
@@ -588,15 +751,46 @@ fn imx6ul_bundle(sh: &Shell) -> Result<&'static [u8], String> {
     })
 }
 
+fn imx6ul_own_boot() -> Result<(&'static [u8], &'static [u8]), String> {
+    let transition = imx6ul::transition()
+        .ok_or("no imx6ul transition kernel baked in, this is a local build without CI assets")?;
+    let uboot = imx6ul::uboot()
+        .ok_or("no imx6ul u-boot baked in, this is a local build without CI assets")?;
+    Ok((transition, uboot))
+}
+
+fn imx6ul_convert(sh: &Shell) -> Result<(), String> {
+    if !sh.reachable() && link::status(&sh.host()).is_some() {
+        sh.livi_shell_on()?;
+    }
+    let (transition, uboot) = imx6ul_own_boot()?;
+    let bundle = imx6ul_bundle(sh)?;
+    println!(
+        "Updating your LIVI Link. This takes a few minutes and restarts the device a couple of times \
+         — keep it plugged in and do not switch it off."
+    );
+    let say = |line: &str| {
+        if line.contains("staging the own-boot kernel") {
+            println!("  Step 1 of 3: preparing the new system …");
+        } else if line.contains("writing our U-Boot and the FIT kernel") {
+            println!("  Step 2 of 3: writing the firmware …");
+        } else if line.contains("chainloads our U-Boot") {
+            println!("  Step 3 of 3: finishing up …");
+        }
+    };
+    imx6ul::install(sh, transition, uboot, bundle, &backup_dir(), &say)?;
+    println!("Done — your LIVI Link is running the new firmware.");
+    Ok(())
+}
+
 fn update_livi_link() -> Result<(), String> {
     let host = pick_host();
     let before = link::status(&host).ok_or("the dongle does not answer as LIVI Link")?;
-    let bundle = if before.target.starts_with("imx6ul_") {
-        imx6ul_bundle(&Shell::new(&host))?
-    } else {
-        link::bundle(&before.target)
-            .ok_or_else(|| format!("this tool carries no firmware for {}", before.target))?
-    };
+    if before.target.starts_with("imx6ul_") {
+        return imx6ul_convert(&Shell::new(&host));
+    }
+    let bundle = link::bundle(&before.target)
+        .ok_or_else(|| format!("this tool carries no firmware for {}", before.target))?;
     println!(
         "== {} runs {} ({}), uploading {} bytes",
         before.model,
@@ -607,7 +801,14 @@ fn update_livi_link() -> Result<(), String> {
     let done = match link::update(&host, bundle) {
         Ok(done) => done,
         Err(e) => {
-            let typ = link::refused(&e).ok_or(e)?;
+            let refused = link::refused(&e);
+            if before.target == Family::V821b.target() && (refused.is_some() || link::cut_off(&e)) {
+                println!(
+                    "== the firmware on the dongle cannot replace its boot loader, installing over USB boot"
+                );
+                return v821b_usbflash(None);
+            }
+            let typ = refused.ok_or(e)?;
             if before.target.starts_with("imx6ul_") {
                 println!(
                     "== the firmware on the dongle does not take this bundle yet, installing it from the rescue system"
@@ -761,9 +962,10 @@ fn report(line: &str) {
 fn usage() -> &'static str {
     "usage: livi-link-provision [detect]
   dongle backup [dir]  full raw dump of every mtd partition, for hardware without a target yet
-  dongle arm imx6ul  provision [lfwb] | restore [backup dir] | flash <lfwb> [--write] | kernel <zImage> [--write] | backup [dir] | push <local> <remote> | sh 'CMD' | bootstrap | usbscan
+  dongle arm imx6ul  provision [lfwb] | restore [backup dir] | flash <lfwb> [--write] | kernel <zImage> [--write] | own-uboot <u-boot.bin> [--write] | own-boot <u-boot.bin> [lfwb] [--write] | convert | restore-set <backup dir> | backup [dir] | push <local> <remote> | sh 'CMD' | bootstrap | usbscan
   dongle arm ax520   info | install-shell | verify-hw | selftest [N] | backup [dir] | flash <lfwb> | provision [lfwb]
-  dongle riscv v821b info | install-shell | verify-hw | selftest [N] | backup [dir] | flash <lfwb> | provision [lfwb]"
+  dongle riscv v821b info | install-shell | verify-hw | selftest [N] | backup [dir] | flash <lfwb> | provision [lfwb] | ramboot [lfwb] | usbflash [lfwb]
+  dongle mips x1600  info | usbboot | ramboot <tpl> <kernel.fit> <uboot-proper> | flash [bundle.lfwb] | write <mtd> <image>"
 }
 
 fn backup_dir() -> PathBuf {
@@ -924,6 +1126,59 @@ fn v821b_flash(lfwb: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn v821b_bundle(lfwb: Option<&PathBuf>) -> Result<std::borrow::Cow<'static, [u8]>, String> {
+    match lfwb {
+        Some(path) => std::fs::read(path)
+            .map(Into::into)
+            .map_err(|e| format!("read {path:?}: {e}")),
+        None => link::bundle(Family::V821b.target())
+            .map(Into::into)
+            .ok_or_else(|| {
+                "no V821B firmware baked in, this is a local build without CI assets".into()
+            }),
+    }
+}
+
+fn v821b_recovery(lfwb: Option<&PathBuf>) -> Result<(), String> {
+    v821b::recovery(&v821b_bundle(lfwb)?, &report)?;
+    println!("== the recovery runs from RAM at {DEFAULT_HOST}, nothing was written");
+    Ok(())
+}
+
+fn v821b_usbflash(lfwb: Option<&PathBuf>) -> Result<(), String> {
+    if let Some(dir) = v821b::provision(&v821b_bundle(lfwb)?, &backup_dir(), &report)? {
+        println!(
+            "== vendor firmware saved in {}",
+            livi_link_provision::tilde(&dir)
+        );
+    }
+    let now = wait_for_livi_link(DEFAULT_HOST)?;
+    println!(
+        "\n== done, the dongle runs LIVI Link {} ({})",
+        now.version, now.build
+    );
+    Ok(())
+}
+
+fn v821b_stock_to_fel(sh: &mut livi_link_provision::dongle::shell::BindShell) -> bool {
+    use livi_link_provision::dongle::riscv::v821b::ENTER_FEL;
+    if sh.run(ENTER_FEL).is_err()
+        || sh
+            .run("(sleep 1; sync; reboot -f) >/dev/null 2>&1 &")
+            .is_err()
+    {
+        return false;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if v821b::Fel::present() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    false
+}
+
 fn v821b_provision(lfwb: Option<&PathBuf>) -> Result<(), String> {
     hook::install_bindshell(&ota_cache_dir())?;
     let mut sh = livi_link_provision::dongle::shell::BindShell::connect(300)?;
@@ -934,6 +1189,11 @@ fn v821b_provision(lfwb: Option<&PathBuf>) -> Result<(), String> {
         );
     }
     println!("hw: V821B+AIC8800D80 ✓  → backup + flash");
+    if v821b_stock_to_fel(&mut sh) {
+        return v821b_usbflash(lfwb);
+    }
+    println!("== this firmware does not switch to FEL, writing from its own system");
+    let mut sh = livi_link_provision::dongle::shell::BindShell::connect(300)?;
     let dir = backup_dir();
     livi_link_provision::dongle::riscv::v821b::backup_stock(&mut sh, &dir)?;
     match lfwb {

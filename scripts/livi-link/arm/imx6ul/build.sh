@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # LIVI-Link i.MX6ULL dongle kernel for the module RADIO names (board.sh): zImage with the initramfs
-# built in and our DTB appended, which the provisioner stages for the vendor U-Boot (dongle arm
-# imx6ul kernel <image> --write), and the Bluetooth modules and livid for the rootfs.
+# built in, wrapped with our DTB into a kernel FIT that our U-Boot boots with bootm (the provisioner
+# writes it to the boot partition, dongle arm imx6ul kernel <image> --write), and the Bluetooth
+# modules and livid for the rootfs.
 # Order: ../../../firmware/build-userspace.sh <this dir>, build.sh, ../../../firmware/build-rootfs.sh <this dir>,
 # ../../../firmware/pack-bundle.sh <this dir>.
 set -euo pipefail
@@ -18,6 +19,7 @@ fetch_kernel
 fetch_firmware
 
 log "apply kernel patches (bus clocks on the ULL, USB gadget without BSV wait, no charger detection, MX25L128 quad from SFDP, mwifiex AP receive rate)"
+apply_patches "$COMMON/patches/linux" "$KDIR"
 apply_patches "$HERE/kernel-patches" "$KDIR"
 
 log "install the board DTS with the $RADIO part"
@@ -182,7 +184,18 @@ log "layer the LIVI i.MX6ULL config onto allnoconfig"
   --enable USB_MXS_PHY \
   --enable USB_CHIPIDEA \
   --enable USB_CHIPIDEA_UDC \
-  --disable USB_CHIPIDEA_HOST \
+  --enable USB \
+  --enable USB_EHCI_HCD \
+  --enable USB_CHIPIDEA_HOST \
+  --enable USB_NET_DRIVERS \
+  --enable USB_USBNET \
+  --enable USB_NET_CDC_NCM \
+  --disable USB_NET_AX8817X \
+  --disable USB_NET_AX88179_178A \
+  --disable USB_NET_NET1080 \
+  --disable USB_NET_CDC_SUBSET \
+  --disable USB_NET_ZAURUS \
+  --disable USB_RTL8153_ECM \
   --enable USB_GADGET \
   --enable USB_LIBCOMPOSITE \
   --enable USB_CONFIGFS \
@@ -219,7 +232,7 @@ log "layer the LIVI i.MX6ULL config onto allnoconfig"
 make ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
 
 # Everything the ways in hang on has to have survived olddefconfig, a dropped dependency is silent.
-for sym in SOC_IMX6UL ARM_APPENDED_DTB SERIAL_IMX USB_CHIPIDEA_UDC USB_CHIPIDEA_IMX USB_MXS_PHY USB_CONFIGFS_NCM \
+for sym in SOC_IMX6UL ARM_APPENDED_DTB SERIAL_IMX USB_CHIPIDEA_UDC USB_CHIPIDEA_HOST USB_CHIPIDEA_IMX USB_MXS_PHY USB_NET_CDC_NCM USB_CONFIGFS_NCM \
            MMC_SDHCI_ESDHC_IMX CFG80211 BRIDGE SPI_FSL_QUADSPI MTD_SPI_NOR NVMEM_IMX_OCOTP \
            LEDS_TRIGGER_HEARTBEAT IMX2_WDT MTD_BLOCK SQUASHFS SQUASHFS_XZ I2C_IMX I2C_CHARDEV \
            SERIAL_DEV_CTRL_TTYPORT BLK_DEV_WRITE_MOUNTED "${RADIO_BUILTIN[@]}"; do
@@ -268,10 +281,59 @@ log "  $(wc -l < "$MODOUT/load") modules, $(cat "$MODOUT"/*.ko | wc -c) B"
 ZIMAGE=$KDIR/arch/arm/boot/zImage
 DTB=$DTS_DIR/imx6ull-livi-link.dtb
 [[ -f $ZIMAGE && -f $DTB ]] || { log "build did not produce zImage + DTB"; exit 4; }
-cat "$ZIMAGE" "$DTB" > "$KERNEL_IMG"
-SIZE=$(stat -c%s "$KERNEL_IMG")
-log "zImage $(stat -c%s "$ZIMAGE") B + DTB $(stat -c%s "$DTB") B = $SIZE B of $KERNEL_MAX B U-Boot reads"
-(( SIZE <= KERNEL_MAX )) || { log "image is $((SIZE - KERNEL_MAX)) B too large for the vendor U-Boot"; exit 6; }
-log "done: $KERNEL_IMG"
+MKIMAGE=$(command -v mkimage || true)
+[[ -x $MKIMAGE ]] || MKIMAGE=$(ls "${XDG_CACHE_HOME:-$HOME/.cache}"/livi/imx6ul-uboot/u-boot-*/tools/mkimage 2>/dev/null | head -1)
+[[ -x $MKIMAGE ]] || { log "no mkimage (run u-boot.sh first, or install u-boot-tools)"; exit 3; }
 
-LIVID_FEATURES=imx6ul build_livid
+log "wrap zImage + DTB into the kernel FIT our U-Boot boots with bootm"
+cp "$ZIMAGE" "$OUT/zImage"
+cp "$DTB" "$OUT/imx6ull-livi-link.dtb"
+cat > "$OUT/kernel.its" <<EOF
+/dts-v1/;
+/ {
+	description = "LIVI Link i.MX6ULL";
+	#address-cells = <1>;
+	images {
+		kernel {
+			data = /incbin/("zImage");
+			type = "kernel";
+			arch = "arm";
+			os = "linux";
+			compression = "none";
+			load = <0x81000000>;
+			entry = <0x81000000>;
+			hash { algo = "crc32"; };
+		};
+		fdt {
+			data = /incbin/("imx6ull-livi-link.dtb");
+			type = "flat_dt";
+			arch = "arm";
+			compression = "none";
+			load = <0x83000000>;
+			hash { algo = "crc32"; };
+		};
+	};
+	configurations {
+		default = "conf";
+		conf { kernel = "kernel"; fdt = "fdt"; };
+	};
+};
+EOF
+PATH="$KDIR/scripts/dtc:$PATH" "$MKIMAGE" -f "$OUT/kernel.its" "$KERNEL_IMG" >/dev/null
+SIZE=$(stat -c%s "$KERNEL_IMG")
+BOOT_PART=$((0x340000))
+log "kernel FIT: zImage $(stat -c%s "$ZIMAGE") B + DTB $(stat -c%s "$DTB") B -> $SIZE B of $BOOT_PART B boot partition"
+(( SIZE <= BOOT_PART )) || { log "FIT is $((SIZE - BOOT_PART)) B too large for the boot partition"; exit 6; }
+
+log "rebuild zImage without the USB host for the transition image"
+./scripts/config --disable USB
+make ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
+make ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" -j"$JOBS" zImage
+TRANSITION=$OUT/$NAME-transition.zimg
+cat "$ZIMAGE" "$DTB" > "$TRANSITION"
+TSIZE=$(stat -c%s "$TRANSITION")
+log "transition zImage (vendor-bootable, new-layout DTB): $TSIZE B of $KERNEL_MAX B vendor window"
+(( TSIZE <= KERNEL_MAX )) || { log "transition image is $((TSIZE - KERNEL_MAX)) B too large for the vendor window"; exit 6; }
+log "done: $KERNEL_IMG + $TRANSITION"
+
+LIVID_FEATURES=imx6ul,usb-host build_livid

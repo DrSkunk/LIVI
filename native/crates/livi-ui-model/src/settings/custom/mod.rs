@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
+mod api;
 mod bindings;
+pub mod bluetooth;
 mod car;
 pub mod clock;
+mod color_profile;
 mod devices;
 pub mod eq;
 pub mod files;
@@ -45,10 +48,14 @@ pub fn rows(page: CustomPage, state: &Value, t: &Strings, facts: &Facts) -> Opti
     Some(match page {
         CustomPage::DabReceiver => radio::receiver(&radio::dab(state), t),
         CustomPage::DabStations => radio::stations(&radio::dab(state), t),
-        CustomPage::FmReceiver => radio::fm_receiver(&radio::fm(state), t),
+        CustomPage::FmReceiver => {
+            radio::fm_receiver(&radio::fm(state), radio::dab(state).logo_load, t)
+        }
         CustomPage::FmStations => radio::fm_stations(&radio::fm(state), t),
+        CustomPage::ApiToken => api::rows(state, t),
         CustomPage::About => system::about(t, facts),
         CustomPage::AudioInfo => system::audio(state, t),
+        CustomPage::BtDevices => bluetooth::devices(state, t),
         CustomPage::SoftwareUpdate => system::update(state, t, facts),
         CustomPage::Restart => system::power(state, t, true),
         CustomPage::PowerOff => system::power(state, t, false),
@@ -59,16 +66,17 @@ pub fn rows(page: CustomPage, state: &Value, t: &Strings, facts: &Facts) -> Opti
         CustomPage::Ethernet => wifi::ethernet(state, t),
         CustomPage::CarReadings => car::readings(state, t),
         CustomPage::Obd2Info => car::obd2(state, t),
+        CustomPage::CarService => car::service(state, t),
         CustomPage::DashboardLayouts => car::layouts(state, t),
         CustomPage::GpsInfo => gps::data(state, t),
         CustomPage::GpsHwInfo => gps::hardware(state, t),
         CustomPage::IconUploader => icon::rows(state, t),
         CustomPage::MfiCertificate => mfi::rows(state, t),
         CustomPage::Network => network::rows(state, t),
+        CustomPage::ColorProfile(screen) => color_profile::rows(screen, state, t),
         CustomPage::Touch(screen) => touch::rows(screen, state, t),
-        CustomPage::EqCurve => eq::curve(state, eq::Dots::Off),
-        CustomPage::EqFilterCurve => eq::curve(state, eq::Dots::Picked),
-        CustomPage::EqFiltersCurve => eq::curve(state, eq::Dots::All),
+        CustomPage::EqCurve => eq::curve(state, false),
+        CustomPage::EqFilterCurve => eq::curve(state, true),
         CustomPage::EqFilter => eq::filter(state, t),
         CustomPage::EqFilters => eq::filters(state, t),
         CustomPage::EqProfile => eq::profile(state, t),
@@ -89,6 +97,7 @@ pub fn watch(page: CustomPage) -> Option<Watch> {
         CustomPage::Network => Some(Watch::Network),
         CustomPage::WifiLinkInfo
         | CustomPage::WifiApPeers
+        | CustomPage::BtDevices
         | CustomPage::WifiClientInfo
         | CustomPage::Ethernet => Some(Watch::LinkSpeed),
         CustomPage::SoftwareUpdate => Some(Watch::Act(Action::CheckUpdate)),

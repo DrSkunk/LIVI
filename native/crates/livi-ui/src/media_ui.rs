@@ -107,11 +107,15 @@ fn tick(ui: &AppWindow) {
             || l.picked.is_some();
         (keep, emit)
     });
+    crate::secondary::progress(ui);
     if let Some((playing, audible)) = emit {
         crate::media_state(playing, audible);
     }
-    let wanted =
-        keep && (ui.get_page() == Page::Media || ui.get_video_shown() || ui.get_mirrored());
+    let wanted = keep
+        && (ui.get_page() == Page::Media
+            || ui.get_video_shown()
+            || ui.get_mirrored()
+            || crate::secondary::media_shown());
     TICK.with(|t| match (wanted, t.running()) {
         (true, false) => {
             let weak = ui.as_weak();
@@ -128,6 +132,7 @@ fn tick(ui: &AppWindow) {
 
 pub fn follow(ui: &AppWindow) {
     tick(ui);
+    crate::secondary::media(ui);
 }
 
 pub fn silent(ui: &AppWindow, on: bool) {
@@ -135,7 +140,7 @@ pub fn silent(ui: &AppWindow, on: bool) {
     tick(ui);
 }
 
-pub fn apply_media(ui: &AppWindow, client: Option<&Client>, mut m: MediaView) {
+pub fn apply_media(ui: &AppWindow, mut m: MediaView) {
     if let Some(art) = m.track_art.take() {
         LIVE.with_borrow_mut(|l| l.track_art = art);
         render_track(ui);
@@ -202,11 +207,10 @@ pub fn apply_media(ui: &AppWindow, client: Option<&Client>, mut m: MediaView) {
             artwork: art.as_ref().map(|p| (p.as_bytes(), p.width(), p.height())),
         });
     }
-    if new_session && ui.get_show_spectrum() {
+    if new_session {
         ui.set_show_spectrum(false);
-        if let Some(c) = client {
-            c.spectrum(false);
-        }
+        crate::secondary::hide_spectrum();
+        crate::want_spectrum(ui);
     }
     tick(ui);
 }
@@ -419,6 +423,11 @@ fn playing_kind(ui: &AppWindow) -> Option<Kind> {
     }
 }
 
+fn playing_source(ui: &AppWindow) -> Option<usize> {
+    let kind = playing_kind(ui)?;
+    LIVE.with_borrow(|l| sources::playing(&l.sources, kind, l.files.file.as_deref()))
+}
+
 fn described(artist: &str, album: &str, track: u32, tracks: u32) -> String {
     [artist, album]
         .into_iter()
@@ -519,10 +528,12 @@ fn to_picker(ui: &AppWindow) {
 /// The user picked the page, a start path still waiting for its source no longer counts.
 pub fn chosen(ui: &AppWindow) {
     LIVE.with_borrow_mut(|l| l.wanted = None);
-    enter(ui);
+    match playing_source(ui) {
+        Some(i) => open(ui, i),
+        None => enter(ui),
+    }
 }
 
-/// The nav tab: where the user left, else the playing source, the only one, or the picker.
 pub fn enter(ui: &AppWindow) {
     if ui.global::<DabState>().get_picking() {
         return render_sources(ui);
@@ -531,7 +542,7 @@ pub fn enter(ui: &AppWindow) {
     if let Some(i) = back {
         return open(ui, i);
     }
-    match sources::entry(&list, playing_kind(ui)) {
+    match sources::entry(&list, playing_source(ui)) {
         Entry::Open(i) => open(ui, i),
         Entry::Picker => to_picker(ui),
     }
@@ -794,6 +805,9 @@ fn flash(ui: &AppWindow, which: Pressed) {
 
 pub fn pressed_feedback(ui: &AppWindow, which: Pressed) {
     flash(ui, which);
+    if which == Pressed::Play && crate::video_ui::controls_on_screen(ui) {
+        crate::video_ui::wake_mirror(ui);
+    }
     let now = Instant::now();
     LIVE.with_borrow_mut(|l| match which {
         Pressed::Play
@@ -807,6 +821,14 @@ pub fn pressed_feedback(ui: &AppWindow, which: Pressed) {
         Pressed::Next => {}
     });
     tick(ui);
+}
+
+pub(crate) fn step(ui: &AppWindow, steps: i32) {
+    tick(ui);
+    let view = ui.global::<DabState>().get_view();
+    if matches!(view, MediaSource::Cd | MediaSource::Files) || ui.get_can_seek() {
+        crate::keys_ui::seek_step(ui, steps as f32);
+    }
 }
 
 pub(crate) fn act(ui: &AppWindow, client: &Client, which: Pressed, control: MediaControl) {
@@ -930,6 +952,7 @@ pub fn wire(ui: &AppWindow, client: &Client) {
                 Kind::Usb | Kind::Local => {
                     crate::report_page(&ui);
                     enter_files(&ui, &c);
+                    follow(&ui);
                 }
             }
         }
@@ -959,6 +982,7 @@ pub fn wire(ui: &AppWindow, client: &Client) {
                 return c.act(Action::FilesOpen { path: entry.path });
             }
             ui.global::<DabState>().set_files_browsing(false);
+            follow(&ui);
             c.act(Action::FilesPlay { path: entry.path });
         }
     });
@@ -982,11 +1006,23 @@ pub fn wire(ui: &AppWindow, client: &Client) {
             } else {
                 browse(&ui, &c);
             }
+            follow(&ui);
         }
     });
     d.on_cd_eject({
         let c = client.clone();
         move || c.act(Action::CdEject)
+    });
+    d.on_station_list({
+        let weak = weak.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let path = match ui.global::<DabState>().get_view() {
+                MediaSource::Fm => "/settings/general/fm/fm-stations",
+                _ => "/settings/general/dab/dab-stations",
+            };
+            crate::open_path(&ui, path);
+        }
     });
     d.on_to_picker({
         let weak = weak.clone();

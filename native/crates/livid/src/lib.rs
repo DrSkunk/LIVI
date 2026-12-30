@@ -24,6 +24,8 @@ mod mfid;
 mod netd;
 #[cfg(all(target_os = "linux", feature = "screen"))]
 mod screen;
+#[cfg(all(target_os = "linux", feature = "usb-host"))]
+mod usbd;
 #[cfg(target_os = "linux")]
 mod wifid;
 
@@ -36,6 +38,9 @@ fn board() -> (&'static str, &'static str) {
     }
     if has(b"livi,f133b-xfh") {
         return ("F133-XFH", "f133b_xfh");
+    }
+    if has(b"livi,link-x1600") {
+        return ("X1600 + AIC8800D80", "x1600_aic8800d80");
     }
     #[cfg(feature = "imx6ul")]
     if has(b"livi,link-imx6ull") {
@@ -59,7 +64,7 @@ fn sdio_ids() -> Vec<String> {
 fn wifi_standards(target: &str) -> livi_link_ap::server::Standards {
     use livi_link_ap::server::Standards;
     match target {
-        "v821b_aic8800d80" | "ax520_aic8800d80" | "f133b_xfh" => Standards {
+        "v821b_aic8800d80" | "ax520_aic8800d80" | "x1600_aic8800d80" | "f133b_xfh" => Standards {
             vht: true,
             he: true,
         },
@@ -70,6 +75,16 @@ fn wifi_standards(target: &str) -> livi_link_ap::server::Standards {
             }
         }
         _ => Standards::default(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn v821b_boot(image: &[u8], _now: &[u8]) -> Result<Vec<u8>, String> {
+    let fit = [0xd0, 0x0d, 0xfe, 0xed];
+    if image.starts_with(&fit) || image.starts_with(b"ANDROID!") {
+        Ok(image.to_vec())
+    } else {
+        Err("neither a LIVI Link nor a vendor boot image".into())
     }
 }
 
@@ -112,17 +127,24 @@ fn web_caps(args: &[String]) -> livi_web::WebCaps {
                 ..Default::default()
             },
         ),
+        "x1600_aic8800d80" => (
+            true,
+            livi_web::Flash {
+                mtd: vec![
+                    slot(0, "mtdblock0", &[0x06, 0x05, 0x04, 0x03], 0x8_0000),
+                    slot(1, "mtdblock1", &[0xd0, 0x0d, 0xfe, 0xed], 0x40_0000),
+                    slot(2, "mtdblock2", b"hsqs", 0xa0_0000),
+                ],
+                ..Default::default()
+            },
+        ),
         #[cfg(feature = "imx6ul")]
         t if t.starts_with("imx6ul_") => (
             false,
             livi_web::Flash {
                 mtd: vec![
-                    livi_web::MtdSlot {
-                        stage: Some(imx6ul::stage_kernel),
-                        before_write: Some(imx6ul::erase_env),
-                        ..slot(2, "mtdblock2", b"", 0x34_0000)
-                    },
-                    slot(3, "mtdblock3", b"hsqs", 0xc6_0000),
+                    slot(3, "mtdblock3", &[0xd0, 0x0d, 0xfe, 0xed], 0x34_0000),
+                    slot(4, "mtdblock4", b"hsqs", 0xbe_0000),
                 ],
                 ..Default::default()
             },
@@ -131,9 +153,15 @@ fn web_caps(args: &[String]) -> livi_web::WebCaps {
             true,
             livi_web::Flash {
                 mtd: vec![
-                    slot(1, "mtdblock1", b"ANDROID!", 0x31_0000),
+                    slot(0, "mtdblock0", &[0x6f, 0x00], 0x6_0000),
+                    livi_web::MtdSlot {
+                        stage: Some(v821b_boot),
+                        ..slot(1, "mtdblock1", b"", 0x31_0000)
+                    },
+                    slot(2, "mtdblock2", b"", 0x31_0000),
                     slot(3, "mtdblock3", b"hsqs", 0x48_0000),
                 ],
+                required: vec![0, 1, 2],
                 ..Default::default()
             },
         ),
@@ -153,6 +181,7 @@ fn web_caps(args: &[String]) -> livi_web::WebCaps {
         mfi: mfid::STATE.into(),
         bt: "hci0".into(),
         led,
+        led_color: led && ledd::has_pixel(),
         flash,
         update_conf: livi_base::run::UPDATE_CONF.into(),
     }
@@ -172,7 +201,7 @@ pub fn main() -> ExitCode {
             Some(sub) => (sub.as_str(), args[2..].to_vec()),
             None => {
                 eprintln!(
-                    "usage: livid <bt-up|bt-probe|btd|config|httpd|ledd|mdnsd|mfid|netd|wifid> [args…]"
+                    "usage: livid <bt-up|bt-probe|btd|config|httpd|ledd|mdnsd|mfid|netd|usbd|wifid> [args…]"
                 );
                 return ExitCode::from(2);
             }
@@ -209,6 +238,8 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Option<i32> {
         "netd" => netd::run(rest),
         "config" => config::run(rest),
         "mfid" => mfid::run(),
+        #[cfg(feature = "usb-host")]
+        "usbd" => usbd::run(),
         "wifid" => wifid::run(rest),
         #[cfg(feature = "screen")]
         "splash" => screen::splash(),

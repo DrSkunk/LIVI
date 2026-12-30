@@ -52,7 +52,8 @@ BUSYBOX_APPLETS="
   PS TOP KILL KILLALL PKILL PGREP PIDOF FREE DMESG
   MOUNT UMOUNT MKSWAP SWAPON SWAPOFF BLKID MDEV
   INSMOD RMMOD FLASHCP FLASH_ERASEALL DEVMEM I2CDETECT I2CDUMP I2CGET I2CSET
-  HOSTNAME IFCONFIG IP NETSTAT PING NC BRCTL TELNETD UDHCPD
+  HOSTNAME IFCONFIG IP NETSTAT PING NC BRCTL TELNETD UDHCPD RX
+  SWITCH_ROOT CTTYHACK
 "
 
 LIBNL_VER=3.12.0
@@ -70,27 +71,13 @@ command -v "${US_CROSS}gcc" >/dev/null || {
 MUSL_PREFIX=$STAGE/musl-$US_ARCH
 LIBNL_PREFIX=$STAGE/libnl3
 HOSTAPD_CONFIG=$(sha256sum "$COMMON/hostapd-build.config" | cut -c1-12)
-PINS="$US_LINK musl-$MUSL_VER busybox-$BUSYBOX_VER libnl-$LIBNL_VER hostapd-$HOSTAPD_VER-$HOSTAPD_CONFIG"
+HOSTAPD_PATCHES=$(cat "$COMMON"/patches/hostapd/*.patch | sha256sum | cut -c1-12)
+PINS="$US_LINK musl-$MUSL_VER busybox-$BUSYBOX_VER libnl-$LIBNL_VER hostapd-$HOSTAPD_VER-$HOSTAPD_CONFIG-$HOSTAPD_PATCHES"
 if [[ "$(cat "$BUILD/pins" 2>/dev/null)" != "$PINS" ]]; then
   rm -rf "$MUSL_PREFIX" "$LIBNL_PREFIX" "$USERSPACE/rescue" \
     "$USERSPACE/bin/busybox" "$USERSPACE/usr/sbin/hostapd" \
     "$USERSPACE/lib/libc.so" "$USERSPACE/usr/lib"/libnl-*
 fi
-
-fetch() {
-  local url=$1 out=$2 sha=$3
-  if [[ -f "$out" ]] && echo "$sha  $out" | sha256sum -c --status 2>/dev/null; then
-    return 0
-  fi
-  rm -f "$out"
-  log "fetch $(basename "$out")"
-  download "$url" -o "$out"
-  echo "$sha  $out" | sha256sum -c || {
-    rm -f "$out"
-    log "$(basename "$out") does not match its hash"
-    exit 3
-  }
-}
 
 if [[ ! -f "$MUSL_PREFIX/lib/libc.a" ]]; then
   fetch "$MUSL_URL" "$SRC/musl-${MUSL_VER}.tar.gz" "$MUSL_SHA"
@@ -203,6 +190,7 @@ if [[ ! -x "$USERSPACE/usr/sbin/hostapd" ]]; then
   fetch "$HOSTAPD_URL" "$SRC/hostapd-${HOSTAPD_VER}.tar.gz" "$HOSTAPD_SHA"
   rm -rf "$HA_SRC"
   tar -xzf "$SRC/hostapd-${HOSTAPD_VER}.tar.gz" -C "$SRC"
+  apply_patches "$COMMON/patches/hostapd" "$HA_SRC"
   log "build hostapd ${HOSTAPD_VER}"
   (
     cd "$HA_SRC/hostapd"

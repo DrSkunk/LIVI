@@ -18,7 +18,10 @@ mod audio;
 mod camera;
 mod can_telemetry;
 mod cd;
+mod color_profile;
 mod devices;
+#[cfg(all(usb_host, feature = "sdr", feature = "net"))]
+mod dns;
 mod dongle;
 mod files;
 #[cfg(feature = "net")]
@@ -48,6 +51,7 @@ mod radio;
 pub mod removable;
 pub mod resources;
 mod server;
+mod service;
 mod services;
 mod sun_schedule;
 mod system;
@@ -57,6 +61,8 @@ mod ui;
 #[cfg_attr(not(feature = "net"), allow(dead_code, unused_imports))]
 mod update;
 mod vehicle;
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "net"))]
+mod web;
 
 pub use app::main;
 
@@ -82,6 +88,8 @@ pub use update::{Install, Installer};
 #[cfg(in_process)]
 pub use vehicle::api::publish_from_host;
 pub use vehicle::api_cli;
+#[cfg(all(target_os = "android", feature = "net"))]
+pub use web::{WebHost, set_web_host};
 
 pub enum Exit {
     Quit,
@@ -133,7 +141,6 @@ pub async fn run(
         .unwrap_or_default();
     let mut saved = files::state_files::saved(&user_data);
     let (resume_radio, resume_media) = (saved.radio, saved.media.take());
-    let last_source = saved.last_source.clone();
     let start = projection::start_page(
         &config,
         saved.ui_path.as_deref(),
@@ -174,12 +181,16 @@ pub async fn run(
         mfi: Default::default(),
         minidsp: Default::default(),
         network: Default::default(),
+        api_token: vehicle::viss::auth::issued(&user_data.join("api/jwt")),
         config,
     });
     let (asks_tx, asks, dongle_asks, update_asks) = projection::ui_channels(wants);
     let core = Arc::new(
         Core::new(hub, config_file, uid, quit.clone(), asks_tx)
             .with_mfi(user_data.join("mfi"))
+            .with_jwt(user_data.join("api/jwt"))
+            .with_profiles(user_data.join(color_profile::DIR))
+            .with_service(user_data.clone())
             .with_shared(Shared::new(&paths.helper.shared)),
     );
     if let Err(e) = core.refresh_mfi().await {
@@ -194,6 +205,7 @@ pub async fn run(
 
     tokio::spawn(dongle::run(core.hub.clone(), dongle_asks));
     tokio::spawn(core.clone().save_on_apply());
+    tokio::spawn(service::follow(core.clone()));
     tokio::spawn(system::wifi_options::follow(core.clone()));
     let (inside, inside_rx) = tokio::sync::mpsc::unbounded_channel();
     let (outside, outside_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -241,6 +253,8 @@ pub async fn run(
         update_asks,
         res.installer.clone(),
     ));
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "net"))]
+    tokio::spawn(web::run(core.clone(), paths.helper.web.clone()));
     #[cfg(not(feature = "net"))]
     drop(update_asks);
     if let Some(asks) = core.take_os_update_asks() {
@@ -256,12 +270,20 @@ pub async fn run(
     }
     #[cfg(feature = "net")]
     tokio::spawn(fonts::follow(core.clone(), user_data.join("fonts")));
-    files::state_files::start(&core, core.activity(), &user_data, last_source);
+    let leaving =
+        files::state_files::wanted().then(|| files::state_files::start(&core, &user_data));
     tokio::spawn(audio::audio_devices::follow(
         core.hub.clone(),
         res.gstreamer.clone(),
         core.shared.clone(),
     ));
+    if cfg!(target_os = "linux") {
+        tokio::spawn(system::bluetooth::follow(
+            core.hub.clone(),
+            core.shared.clone(),
+            core.link_speed_viewers(),
+        ));
+    }
     system::host_setup::prepare();
     let livi_os = livi_os::active();
     if livi_os {
@@ -323,6 +345,7 @@ pub async fn run(
         settings,
         resume_radio,
         resume_media,
+        core.ui_path.subscribe(),
     );
     tokio::select! {
         _ = server::serve(core.clone(), listener) => {}
@@ -330,10 +353,14 @@ pub async fn run(
         _ = quit.notified() => println!("[core] stopping"),
     }
     core.flush_config();
+    if let Some(leaving) = leaving {
+        let _ = tokio::time::timeout(Duration::from_secs(2), leaving.save()).await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(2), system::gvfs_guard::stop()).await;
     goodbye(&core).await;
     services.stop().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), system::wifi_ap::release_for_quit()).await;
+    let _ = fs::remove_file(&paths.helper.web);
     let _ = fs::remove_file(&socket);
     Ok(if core.restart.load(Ordering::SeqCst) {
         Exit::Restart(
